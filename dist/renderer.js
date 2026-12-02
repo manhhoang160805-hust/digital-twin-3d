@@ -499,8 +499,8 @@ function webgl(T,OrbitControls,vp,onSelect,onStats){
         sg.setIndex(new T.BufferAttribute(cloud.roomShell.indices,1));
         // FrontSide + inward normals = automatic dollhouse culling when viewing from outside/top!
         roomShellMesh=new T.Mesh(sg,new T.MeshStandardMaterial({
-          vertexColors:true,side:T.FrontSide,roughness:.95,transparent:true,opacity:.48,depthWrite:false,
-          polygonOffset:true,polygonOffsetFactor:2,polygonOffsetUnits:2
+          vertexColors:true,side:T.FrontSide,roughness:.94,transparent:true,opacity:.88,depthWrite:true,
+          polygonOffset:true,polygonOffsetFactor:3,polygonOffsetUnits:3
         }));
         const eg=new T.BufferGeometry();
         eg.setAttribute('position',new T.BufferAttribute(cloud.roomShell.edges,3));

@@ -851,25 +851,30 @@ function snapPointsToPlane(cloud,points,plane,cfg,blend=.92,tolMul=3.2){
   return adjusted;
 }
 
-// Edge-preserving bilateral depth smoother over background grid vertices to eliminate micro-pitting.
-function smoothBackgroundGrid(cloud,hidden,groups,passes=2){
+// Edge-preserving 8-neighbor Gaussian bilateral depth smoother over structural background vertices to eliminate micro-pitting.
+function smoothBackgroundGrid(cloud,hidden,groups,passes=3){
   const W=cloud.width,H=cloud.height;
   if(!W||!H)return;
+  const offsets=[[-1,0,2],[1,0,2],[0,-1,2],[0,1,2],[-1,-1,1],[1,-1,1],[-1,1,1],[1,1,1]];
   for(let pass=0;pass<passes;pass++){
     const next=new Float32Array(cloud.positions);
     for(let y=1;y<H-1;y++)for(let x=1;x<W-1;x++){
       const i=y*W+x;
       if(hidden[i]||groups[i]<1||groups[i]>3)continue;
       const z0=-cloud.positions[i*3+2];
-      let sx=cloud.positions[i*3]*2,sy=cloud.positions[i*3+1]*2,sz=cloud.positions[i*3+2]*2,sw=2;
-      for(const nIdx of [i-1,i+1,i-W,i+W]){
+      const sigma=Math.max(.08,z0*.065);
+      let sx=cloud.positions[i*3]*4,sy=cloud.positions[i*3+1]*4,sz=cloud.positions[i*3+2]*4,sw=4;
+      for(const [dx,dy,spatialW] of offsets){
+        const nIdx=(y+dy)*W+(x+dx);
         if(hidden[nIdx]||groups[nIdx]!==groups[i])continue;
         const zn=-cloud.positions[nIdx*3+2];
-        if(Math.abs(zn-z0)<Math.max(.12,z0*.10)){
-          sx+=cloud.positions[nIdx*3];sy+=cloud.positions[nIdx*3+1];sz+=cloud.positions[nIdx*3+2];sw+=1;
+        const diff=zn-z0;
+        if(Math.abs(diff)<sigma*2.2){
+          const w=spatialW*Math.exp(-((diff*diff)/(sigma*sigma)));
+          sx+=cloud.positions[nIdx*3]*w;sy+=cloud.positions[nIdx*3+1]*w;sz+=cloud.positions[nIdx*3+2]*w;sw+=w;
         }
       }
-      if(sw>2){
+      if(sw>4){
         next[i*3]=sx/sw;next[i*3+1]=sy/sw;next[i*3+2]=sz/sw;
         if(cloud.depths)cloud.depths[i]=-sz/sw;
       }
@@ -898,7 +903,7 @@ function computeGridNormals(cloud){
 
 // Build an inward-facing 3D room shell (dollhouse backface-culled walls + floor + corner wireframe)
 // and inpaint background surfaces behind foreground people so occluded areas have zero black holes/dots.
-function buildOcclusionAndRoom(cloud,occludedPerson,planes,cfg){
+function buildOcclusionAndRoom(cloud,occludedPerson,planes,cfg,droppedGap=null){
   const W=cloud.width,H=cloud.height;
   const f=cfg.width/(2*Math.tan(cfg.fov*Math.PI/360));
   const cy=cfg.cameraHeight-(cfg.groundOffset||0);
@@ -949,9 +954,8 @@ function buildOcclusionAndRoom(cloud,occludedPerson,planes,cfg){
   ceilY=Math.max(ceilY,floorY+2.2);
   if(rightX-leftX<2.0){const mid=(leftX+rightX)/2;leftX=mid-1.1;rightX=mid+1.1;}
 
-  // 2. Reconstruct continuous background surface behind foreground people (Occlusion Inpainting)
-  // Dilate person mask by 2 grid cells so depth-transition halos around hair/shoulders are cleanly absorbed
-  // into the smooth wall/floor continuation with zero seams or edge spikes.
+  // 2. Reconstruct continuous background surface behind foreground people & torn cracks (Occlusion Inpainting)
+  // Dilate person mask by 2 grid cells and absorb torn boundary gap cells so zero cracks/holes survive.
   const occDilated=new Uint8Array(occludedPerson);
   for(let pass=0;pass<2;pass++){
     const src=new Uint8Array(occDilated);
@@ -960,6 +964,9 @@ function buildOcclusionAndRoom(cloud,occludedPerson,planes,cfg){
       if(src[i])continue;
       if(src[i-1]||src[i+1]||src[i-W]||src[i+W])occDilated[i]=1;
     }
+  }
+  if(droppedGap){
+    for(let i=0;i<cloud.count;i++)if(droppedGap[i])occDilated[i]=1;
   }
   let occludedCount=0;
   for(let i=0;i<cloud.count;i++){
@@ -1058,20 +1065,39 @@ function buildOcclusionAndRoom(cloud,occludedPerson,planes,cfg){
       }
     }
 
-    // Plane-aware smoothing: only smooth neighbors belonging to the SAME wall/floor plane so corners stay crisp!
-    for(let pass=0;pass<2;pass++){
+    // Plane-aware 8-neighbor Gaussian smoothing on depth & colors so inpainted patches have zero stripes/corners stay crisp!
+    const smoothOffsets=[[-1,0,2],[1,0,2],[0,-1,2],[0,1,2],[-1,-1,1],[1,-1,1],[-1,1,1],[1,1,1]];
+    for(let pass=0;pass<3;pass++){
       const next=new Float32Array(filledT);
       for(let y=1;y<H-1;y++)for(let x=1;x<W-1;x++){
         const i=y*W+x;
         if(!occDilated[i])continue;
         const pid=hitPlaneId[i];
-        let sVal=filledT[i]*2,sW=2;
-        for(const n of [i-1,i+1,i-W,i+W]){
-          if(occDilated[n]&&hitPlaneId[n]===pid){sVal+=filledT[n];sW+=1;}
+        let sVal=filledT[i]*4,sW=4;
+        for(const [dx,dy,nw] of smoothOffsets){
+          const n=(y+dy)*W+(x+dx);
+          if(occDilated[n]&&hitPlaneId[n]===pid){sVal+=filledT[n]*nw;sW+=nw;}
         }
         next[i]=sVal/sW;
       }
       filledT.set(next);
+    }
+    for(let pass=0;pass<2;pass++){
+      const nextCol=new Float32Array(cloud.colors);
+      for(let y=1;y<H-1;y++)for(let x=1;x<W-1;x++){
+        const i=y*W+x;
+        if(!occDilated[i])continue;
+        const pid=hitPlaneId[i];
+        let sr=cloud.colors[i*3]*4,sg=cloud.colors[i*3+1]*4,sb=cloud.colors[i*3+2]*4,sw=4;
+        for(const [dx,dy,nw] of smoothOffsets){
+          const n=(y+dy)*W+(x+dx);
+          if(occDilated[n]&&hitPlaneId[n]===pid){
+            sr+=cloud.colors[n*3]*nw;sg+=cloud.colors[n*3+1]*nw;sb+=cloud.colors[n*3+2]*nw;sw+=nw;
+          }
+        }
+        nextCol[i*3]=sr/sw;nextCol[i*3+1]=sg/sw;nextCol[i*3+2]=sb/sw;
+      }
+      cloud.colors.set(nextCol);
     }
 
     // Build compact mesh covering occluded cells + 1-ring boundary stitch using RECTIFIED 3D rays!
@@ -1108,10 +1134,10 @@ function buildOcclusionAndRoom(cloud,occludedPerson,planes,cfg){
       if(ra<0||rb<0||rc<0)return;
       if(!occDilated[a]&&!occDilated[b]&&!occDilated[c])return;
       const ta=filledT[a],tb=filledT[b],tc=filledT[c],minT=Math.min(ta,tb,tc);
-      if(Math.max(ta,tb,tc)-minT>=minT*.16)return;
+      if(Math.max(ta,tb,tc)-minT>=minT*.24)return;
       const pa=vertPos(ra),pb=vertPos(rb),pc=vertPos(rc);
       const maxEdge=Math.max(len(sub(pb,pa)),len(sub(pc,pb)),len(sub(pa,pc)));
-      if(maxEdge>Math.max(.38,minT*.16))return;
+      if(maxEdge>Math.max(.55,minT*.24))return;
       idx.push(ra,rb,rc);
     };
     for(let y=0;y<H-1;y++)for(let x=0;x<W-1;x++){
@@ -1151,7 +1177,7 @@ function buildOcclusionAndRoom(cloud,occludedPerson,planes,cfg){
     const step=Math.max(1,Math.floor(arr.length/120));
     let n=0;
     for(let i=0;i<arr.length;i+=step){sr+=arr[i][0];sg+=arr[i][1];sb+=arr[i][2];n++;}
-    return [clamp(sr/n*.80,.16,.76),clamp(sg/n*.80,.16,.76),clamp(sb/n*.80,.16,.76)];
+    return [clamp(sr/n*.90,.20,.84),clamp(sg/n*.90,.20,.84),clamp(sb/n*.90,.20,.84)];
   };
   const wallFallback=avgBucket(faceBuckets.backWall,confirmed.backWall?[.26,.35,.41]:[.21,.29,.35]);
   const floorRgb=avgBucket(faceBuckets.floor,confirmed.floor?[.22,.31,.36]:[.18,.25,.30]);
@@ -1299,6 +1325,28 @@ function sceneGeometry(cloud,semantic,bodyMask,cfg){
 
   // Foreground depth-halo dilation (2 passes): removes stretched "curtain" triangles along person/furniture silhouettes
   const gW=cloud.width,gH=cloud.height;
+  if(semantic&&gW>=32&&gH>=32){
+    // 1-pass 3x3 majority speckle cleanup on background pixels so SegFormer pixel noise doesn't punch 4-triangle holes
+    const nextIds=new Int16Array(ids),nextGrp=new Int16Array(groups);
+    for(let y=1;y<gH-1;y++)for(let x=1;x<gW-1;x++){
+      const i=y*gW+x;
+      if(hidden[i])continue;
+      const lbl=semantic.labels[ids[i]]?.toLowerCase();
+      if(lbl==='person'||lbl==='sky'||FG_FURNITURE_CUTOUT.has(lbl))continue;
+      const counts=new Map();
+      let bestG=0,bestId=0,bestCnt=0;
+      for(const ni of [i-1,i+1,i-gW,i+gW]){
+        if(hidden[ni])continue;
+        const ng=groups[ni];
+        if(ng<1||ng>3)continue;
+        const c=(counts.get(ng)||0)+1;
+        counts.set(ng,c);
+        if(c>bestCnt){bestCnt=c;bestG=ng;bestId=ids[ni];}
+      }
+      if(bestCnt>=3&&bestG!==groups[i]){nextGrp[i]=bestG;nextIds[i]=bestId;}
+    }
+    ids.set(nextIds);groups.set(nextGrp);
+  }
   if(gW>=5&&gH>=5){
     for(let pass=0;pass<2;pass++){
       const nextHidden=new Uint8Array(hidden),nextOcc=new Uint8Array(occludedPerson);
@@ -1419,27 +1467,28 @@ function sceneGeometry(cloud,semantic,bodyMask,cfg){
   }
 
   // Smooth remaining micro-ripples on background grid without crossing depth edges.
-  smoothBackgroundGrid(cloud,hidden,groups,2);
+  smoothBackgroundGrid(cloud,hidden,groups,3);
 
   // Filter observed surface triangles: keep co-planar room envelope stitched (wall+window+painting, floor+rug)
-  // while rejecting flying-pixel depth tears & grazing-angle curtain stretches (e.g. tilted CCTV partitions).
+  // while relaxing structural wall/floor grazing angles so CCTV walls/floors don't tear into Swiss-cheese holes.
   const ix=[],camOrigin=[0,cfg.cameraHeight-(cfg.groundOffset||0),0];
   for(let n=0;n<cloud.indices.length;n+=3){
     const a=cloud.indices[n],b=cloud.indices[n+1],c=cloud.indices[n+2];
     if(hidden[a]||hidden[b]||hidden[c])continue;
-    if(semantic&&groups[a]!==groups[b]||semantic&&groups[b]!==groups[c])continue;
+    if(semantic&&(groups[a]!==groups[b]||groups[b]!==groups[c]))continue;
+    const isStruct=groups[a]>=1&&groups[a]<=3;
     const pa=[cloud.positions[a*3],cloud.positions[a*3+1],cloud.positions[a*3+2]];
     const pb=[cloud.positions[b*3],cloud.positions[b*3+1],cloud.positions[b*3+2]];
     const pc=[cloud.positions[c*3],cloud.positions[c*3+1],cloud.positions[c*3+2]];
     const za=-pa[2],zb=-pb[2],zc=-pc[2],minZ=Math.min(za,zb,zc);
-    if(Math.max(za,zb,zc)-minZ>=minZ*.085)continue;
+    if(Math.max(za,zb,zc)-minZ>=minZ*(isStruct?.14:.085))continue;
     const e1=sub(pb,pa),e2=sub(pc,pa),e3=sub(pc,pb);
     const maxEdge=Math.max(len(e1),len(e2),len(e3));
-    if(maxEdge>Math.max(.28,minZ*.115))continue;
+    if(maxEdge>Math.max(isStruct?.42:.28,minZ*(isStruct?.16:.115)))continue;
     if(maxEdge>.15){
       const triN=norm(cross(e1,e2));
       const viewDir=norm(sub(mul(add(add(pa,pb),pc),1/3),camOrigin));
-      if(Math.abs(dot(triN,viewDir))<.22)continue;
+      if(Math.abs(dot(triN,viewDir))<(isStruct?.06:.22))continue;
     }
     ix.push(a,b,c);
   }
@@ -1448,9 +1497,29 @@ function sceneGeometry(cloud,semantic,bodyMask,cfg){
   cloud.structuralPlanes=planes;
   cloud.labels=ids;
 
-  // Build occluded background inpainting & 3D room shell when requested
+  // Build occluded background inpainting & 3D room shell when requested (absorbing crack gaps too!)
   if(cfg.completeRoom){
-    const {occludedMesh,roomShell}=buildOcclusionAndRoom(cloud,occludedPerson,planes,cfg);
+    const vUsed=new Uint8Array(cloud.count);
+    for(let k=0;k<ix.length;k++)vUsed[ix[k]]=1;
+    const droppedGap=new Uint8Array(cloud.count);
+    if(gW>=5&&gH>=5){
+      for(let y=1;y<gH-1;y++)for(let x=1;x<gW-1;x++){
+        const i=y*gW+x;
+        if(hidden[i]||vUsed[i])continue;
+        const lbl=semantic?semantic.labels[ids[i]]?.toLowerCase():'';
+        if(lbl==='sky')continue;
+        let touchesValid=false;
+        for(const [dx,dy] of [[-1,0],[1,0],[0,-1],[0,1]]){
+          const ni=(y+dy)*gW+(x+dx);
+          if(vUsed[ni]||occludedPerson[ni]){touchesValid=true;break;}
+        }
+        if(touchesValid){
+          droppedGap[i]=1;
+          hidden[i]=1;
+        }
+      }
+    }
+    const {occludedMesh,roomShell}=buildOcclusionAndRoom(cloud,occludedPerson,planes,cfg,droppedGap);
     cloud.occludedMesh=occludedMesh;
     cloud.roomShell=roomShell;
   }else{
@@ -2348,6 +2417,6 @@ function extractUnknownDepthObjects(cloud,semantic,existingItems,room,cfg){
   return out;
 }
 
-root.Reconstruction={humanMesh,visibleBodyMesh,shapeFromMask,sampleVisualAppearance,extractSemanticObjects,extractUnknownDepthObjects,sceneGeometry,sample,proxySkeleton,placeInRoom,rescueBodyPixPeople};
+root.Reconstruction={humanMesh,visibleBodyMesh,shapeFromMask,sampleVisualAppearance,extractSemanticObjects,extractUnknownDepthObjects,sceneGeometry,smoothBackgroundGrid,sample,proxySkeleton,placeInRoom,rescueBodyPixPeople};
 if(typeof module!=='undefined')module.exports=root.Reconstruction;
 })(typeof globalThis!=='undefined'?globalThis:this);

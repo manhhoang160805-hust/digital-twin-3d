@@ -1274,6 +1274,106 @@
       assert(health && typeof health.protocol === 'number', 'dist/api/health must return valid JSON metadata');
     });
 
+    test('V23-01: Hole-free room sceneGeometry absorbs semantic speckles and inpaints occluded wall/floor seamlessly', () => {
+      const W = 40, H = 30, count = W * H;
+      const positions = new Float32Array(count * 3);
+      const colors = new Float32Array(count * 3).fill(0.72);
+      const uvs = new Float32Array(count * 2);
+      const depths = new Float32Array(count);
+      const map = new Uint16Array(count);
+      const indices = [];
+      for (let y = 0; y < H; y++) {
+        for (let x = 0; x < W; x++) {
+          const i = y * W + x, u = x / (W - 1), v = y / (H - 1);
+          uvs[i * 2] = u; uvs[i * 2 + 1] = v;
+          const isFloor = y >= 18;
+          const isRightWall = !isFloor && x >= 24;
+          const z = isFloor ? -(4.0 - (y - 18) * 0.14) : (isRightWall ? -(4.0 - (x - 24) * 0.08) : -4.0);
+          const py = isFloor ? 0.0 : (18 - y) * 0.14;
+          const px = (u - 0.5) * 4.4;
+          positions[i * 3] = px; positions[i * 3 + 1] = py; positions[i * 3 + 2] = z;
+          depths[i] = -z;
+          // labels: 0=wall, 1=floor, 2=person, 3=vase (isolated noise speckle)
+          const inPerson = x >= 15 && x <= 20 && y >= 10 && y <= 23;
+          map[i] = inPerson ? 2 : (isFloor ? 1 : 0);
+          if (x < W - 1 && y < H - 1) indices.push(i, i + 1, i + W, i + 1, i + W + 1, i + W);
+        }
+      }
+      // Inject 3 isolated non-furniture speckles on floor & wall
+      map[21 * W + 8] = 3; map[24 * W + 28] = 3; map[7 * W + 10] = 3;
+      const cloud = {
+        count, width: W, height: H, positions, colors, uvs, depths,
+        indices: Uint32Array.from(indices)
+      };
+      const sem = { width: W, height: H, map, labels: ['wall', 'floor', 'person', 'vase'] };
+      R.sceneGeometry(cloud, sem, null, { ...cfg, completeRoom: true });
+      assert(cloud.occludedMesh && cloud.occludedMesh.indices.length > 0, 'Expected non-empty occludedMesh');
+      assert(cloud.roomShell && cloud.roomShell.bounds.width > 1.5, 'Expected valid roomShell bounds');
+      assert(cloud.occludedMesh.positions.every(Number.isFinite), 'All occludedMesh positions must be finite');
+      // Count grid coverage: every vertex used in surviving indices + every occluded/gap inpainted vertex
+      const covered = new Uint8Array(count);
+      for (let k = 0; k < cloud.indices.length; k++) covered[cloud.indices[k]] = 1;
+      for (let i = 0; i < count; i++) if (cloud.hidden[i]) covered[i] = 1; // covered by occludedMesh
+      const coveredRatio = covered.reduce((a, b) => a + b, 0) / count;
+      assert(coveredRatio >= 0.85, `Expected >=85% hole-free coverage, got ${(coveredRatio * 100).toFixed(1)}%`);
+    });
+
+    test('V23-02: 8-neighbor Gaussian smoothBackgroundGrid removes wall micro-pitting without altering furniture', () => {
+      const W = 20, H = 20, count = W * H;
+      const mkGrid = () => {
+        const pos = new Float32Array(count * 3), dep = new Float32Array(count);
+        for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+          const i = y * W + x;
+          const jitter = ((x + y) % 2 === 0 ? 0.04 : -0.04);
+          pos[i * 3] = (x - 10) * 0.1; pos[i * 3 + 1] = (10 - y) * 0.1; pos[i * 3 + 2] = -3.0 + jitter;
+          dep[i] = 3.0 - jitter;
+        }
+        return { width: W, height: H, count, positions: pos, depths: dep };
+      };
+      const stdZ = (c) => {
+        const zs = [];
+        for (let y = 2; y < H - 2; y++) for (let x = 2; x < W - 2; x++) zs.push(c.positions[(y * W + x) * 3 + 2]);
+        const mean = zs.reduce((a, b) => a + b, 0) / zs.length;
+        return Math.sqrt(zs.reduce((a, v) => a + (v - mean) ** 2, 0) / zs.length);
+      };
+      const wall = mkGrid();
+      const hidden = new Uint8Array(count), wallGrp = new Int16Array(count).fill(1);
+      const beforeStd = stdZ(wall);
+      R.smoothBackgroundGrid(wall, hidden, wallGrp, 3);
+      const afterStd = stdZ(wall);
+      assert(afterStd <= beforeStd * 0.6, `Expected >=40% ripple reduction: before=${beforeStd.toFixed(4)}, after=${afterStd.toFixed(4)}`);
+
+      const chair = mkGrid(), chairBefore = chair.positions.slice();
+      const chairGrp = new Int16Array(count).fill(10);
+      R.smoothBackgroundGrid(chair, hidden, chairGrp, 3);
+      assert.deepEqual(Array.from(chair.positions), Array.from(chairBefore), 'Chair positions must remain bit-for-bit untouched');
+    });
+
+    test('V23-03: CameraDriftDetector handles 1.5x multiplicative lighting shift safely while detecting camera pan', () => {
+      const W = 32, H = 24;
+      const det = new TwinEngine.CameraDriftDetector();
+      const mkFrame = (gain, shiftX) => {
+        const buf = new Uint8ClampedArray(W * H * 4);
+        for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+          const sx = (x + shiftX) % W, p = (y * W + x) * 4;
+          const base = (sx < W / 2 ? 32 : 128) + ((sx ^ y) & 15) * 2;
+          buf[p] = Math.min(255, Math.round(base * gain));
+          buf[p + 1] = Math.min(255, Math.round((y < H / 2 ? base : 145 - base * 0.4) * gain));
+          buf[p + 2] = Math.min(255, Math.round((sx < W / 2 ? 120 : 40) * gain));
+          buf[p + 3] = 255;
+        }
+        return buf;
+      };
+      det.lockReference(mkFrame(1.0, 0), W, H, []);
+      for (let k = 0; k < 3; k++) {
+        const res = det.evaluate(mkFrame(1.5, 0), W, H, []);
+        assert(res.drift < 0.04 && !res.recalibrate, `Expected lighting immunity (drift=${res.drift.toFixed(3)})`);
+      }
+      let panned = null;
+      for (let k = 0; k < 3; k++) panned = det.evaluate(mkFrame(1.0, 14), W, H, []);
+      assert(panned.recalibrate, `Expected recalibrate=true on spatial background shift (drift=${panned.drift.toFixed(3)})`);
+    });
+
     // Render report
     const passed = results.filter(r => r.pass).length;
     const failed = results.length - passed;

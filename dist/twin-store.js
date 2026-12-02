@@ -139,28 +139,39 @@ class CameraDriftDetector{
     const cur=this.extractSignature(rgba,width,height,personBoxes);
     if(!cur)return {drift:0,recalibrate:false};
     if(!this.ref){this.ref=cur;return {drift:0,recalibrate:false};}
-    const offsets=[0,0,0];
+    const offsets=[0,0,0],sumRef=[0,0,0],sumCur=[0,0,0];
     let count=0;
     for(let i=0;i<this.gridW*this.gridH;i++){
       if(!this.ref.validMask[i]||!cur.validMask[i])continue;
-      for(let c=0;c<3;c++)offsets[c]+=cur.sig[i*3+c]-this.ref.sig[i*3+c];
+      for(let c=0;c<3;c++){
+        const rVal=this.ref.sig[i*3+c],cVal=cur.sig[i*3+c];
+        offsets[c]+=cVal-rVal;
+        sumRef[c]+=rVal;
+        sumCur[c]+=cVal;
+      }
       count++;
     }
     if(count<Math.max(8,Math.floor(this.gridW*this.gridH*.10))){
       this.streak=0;
       return {drift:this.lastScore,recalibrate:false};
     }
-    // Compensate a global exposure/white-balance shift on mutually visible cells.
-    // Spatial changes remain in the residual even when average brightness is constant.
-    let residual=0;
+    const meanShift=[offsets[0]/count,offsets[1]/count,offsets[2]/count];
+    const gain=[1,1,1];
+    for(let c=0;c<3;c++){
+      const mr=sumRef[c]/count,mc=sumCur[c]/count;
+      gain[c]=mr>.04?clamp(mc/mr,.45,2.2):1;
+    }
+    // Compensate both additive exposure offset and multiplicative lighting gain across mutually visible cells.
+    let addResidual=0,mulResidual=0;
     for(let i=0;i<cur.validMask.length;i++){
       if(!this.ref.validMask[i]||!cur.validMask[i])continue;
       for(let c=0;c<3;c++){
-        const expected=clamp(this.ref.sig[i*3+c]+offsets[c]/count,0,1);
-        residual+=Math.abs(cur.sig[i*3+c]-expected);
+        const refC=this.ref.sig[i*3+c],curC=cur.sig[i*3+c];
+        addResidual+=Math.abs(curC-clamp(refC+meanShift[c],0,1));
+        mulResidual+=Math.abs(curC-clamp(refC*gain[c],0,1));
       }
     }
-    const score=residual/(3*count);
+    const score=Math.min(addResidual,mulResidual)/(3*count);
     this.lastScore=score;
     if(score>=.135)this.streak++;
     else this.streak=Math.max(0,this.streak-1);
