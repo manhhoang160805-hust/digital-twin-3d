@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+weights/*.pt
+weights/*.onnx
+tai-lieu-va-anh/
+docs/*.jpg
+.git/
+tests/__pycache__/

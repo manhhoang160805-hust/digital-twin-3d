@@ -1,0 +1,1296 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <title>Spatial Lab V11 — Automated Verification Suite</title>
+  <style>
+    body{background:#0d1117;color:#e6edf3;font:13px/1.6 ui-monospace,Consolas,monospace;padding:24px;max-width:1080px;margin:auto}
+    h1{font-size:20px;color:#c9f77a;margin:0 0 8px}
+    .summary{padding:14px 18px;border-radius:8px;margin:14px 0;font-weight:700;font-size:15px}
+    .pass-bg{background:#132a1c;border:1px solid #2ea043;color:#7ee787}
+    .fail-bg{background:#34161a;border:1px solid #f85149;color:#ffa198}
+    .row{padding:6px 10px;border-bottom:1px solid #21262d;display:flex;justify-content:space-between;gap:12px}
+    .ok{color:#7ee787}.err{color:#ff7b72}
+  </style>
+</head>
+<body>
+  <h1>Spatial Lab V11 — Regression & Deep Perception Test Suite</h1>
+  <div id="summary" class="summary">Running tests…</div>
+  <div id="results"></div>
+  <script src="cv-core.js"></script>
+  <script src="reconstruction.js"></script>
+  <script src="twin-store.js"></script>
+  <script>
+    const C = window.CVCore, R = window.Reconstruction, TWIN = window.TwinEngine;
+    const results = [];
+    function assert(cond, msg = 'Assertion failed') { if (!cond) throw new Error(msg); }
+    assert.equal = (a, b, msg) => { if (a !== b) throw new Error(msg || `Expected ${JSON.stringify(b)}, got ${JSON.stringify(a)}`); };
+    assert.deepEqual = (a, b, msg) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(msg || `Expected ${JSON.stringify(b)}, got ${JSON.stringify(a)}`); };
+    function test(name, fn) {
+      try { fn(); results.push({ name, pass: true }); }
+      catch (e) { results.push({ name, pass: false, error: e.message || String(e) }); }
+    }
+
+    const cfg = { width: 640, height: 480, fov: 60, humanHeight: 1.7, cameraHeight: 1.3 };
+
+    // --- Original V10 Suite (Regression Guard) ---
+    function make2D(sit = false) {
+      const k = Array.from({ length: 17 }, () => ({ x: 0, y: 0, score: 0 }));
+      for (const [s, h, n, a, x] of [[5, 11, 13, 15, 100], [6, 12, 14, 16, 130]]) {
+        k[s] = { x, y: 50, score: .9 }; k[h] = { x, y: 120, score: .9 };
+        k[n] = { x: x + (sit ? 70 : 0), y: sit ? 130 : 190, score: .9 };
+        k[a] = { x: x + (sit ? 70 : 0), y: sit ? 200 : 260, score: .9 };
+      }
+      return k;
+    }
+    function body3D(kind = 'stand') {
+      const k = Array.from({ length: 17 }, () => ({ x: 320, y: 100, score: .95, local3D: { x: 0, y: -.7, z: 0 } }));
+      for (const [s, h, n, a, sign] of [[5, 11, 13, 15, 1], [6, 12, 14, 16, -1]]) {
+        const seated = kind === 'sit' || kind === 'recline';
+        const joints = [[sign * .2, -.5, kind === 'recline' ? .3 : 0], [sign * .12, 0, 0], [sign * .12, seated ? .1 : .45, seated ? -.45 : 0], [sign * .12, seated ? .55 : .9, seated ? -.45 : 0]];
+        [s, h, n, a].forEach((index, j) => { const [x, y, z] = joints[j]; k[index] = { x: 320 + x * 180, y: 210 + y * 180, score: .95, local3D: { x, y, z } }; });
+      }
+      if (kind === 'hidden') for (const i of [13, 14, 15, 16]) k[i].score = .1;
+      return k;
+    }
+
+    test('V10-01: 2D standing, sitting, occlusion & temporal confirmation', () => {
+      assert.equal(C.posture(make2D()).label, 'Đứng');
+      assert.equal(C.posture(make2D(true)).label, 'Có vẻ ngồi');
+      const hidden = make2D(); hidden[15].score = hidden[16].score = .1;
+      assert.equal(C.posture(hidden).label, 'Chưa rõ');
+      const tracker = new C.Tracker('P', 750);
+      const row = { class: 'person', score: .9, keypoints: make2D(), bbox: [100, 50, 40, 210] };
+      tracker.update([row], 0); assert.equal(tracker.tracks[0].posture.label, 'Chưa rõ');
+      tracker.update([{ ...row, bbox: [102, 50, 40, 210] }], 100);
+      tracker.update([row], 200); assert.equal(tracker.tracks[0].posture.label, 'Đứng');
+      assert.equal(tracker.tracks[0].id, 'P1');
+      tracker.expire(1100); assert.equal(tracker.tracks.length, 0);
+    });
+
+    test('V10-02: 3D knees distinguish sitting & reclined torso', () => {
+      assert.equal(C.posture(body3D()).support, 'standing');
+      assert.equal(C.posture(body3D('sit')).support, 'sitting');
+      const recline = C.posture(body3D('recline'));
+      assert.equal(recline.support, 'sitting');
+      assert.equal(recline.trunk, 'Ngả sau');
+      assert(recline.tilt > 25 && recline.tilt < 35);
+    });
+
+    test('V10-03: Missing lower body never becomes sitting due to chair overlap', () => {
+      const k = body3D('hidden'), p = { class: 'person', bbox: [220, 50, 150, 350], keypoints: k };
+      assert.equal(C.posture(k).support, 'unknown');
+      const occ = C.analyzeOcclusion(p, [{ class: 'chair', id: 'O1', bbox: [200, 220, 190, 180] }]);
+      assert.equal(occ.overlapId, 'O1'); assert.equal(occ.hiddenJoints.length, 4);
+    });
+
+    test('V10-04: Camera-aligned 3D reprojects every joint onto original pixel', () => {
+      const k = body3D('sit'), p = { class: 'person', has3D: true, keypoints: k, bbox: C.bboxFromPose(k) };
+      const o = C.lift(p, cfg, .25), f = cfg.width / (2 * Math.tan(cfg.fov * Math.PI / 360));
+      for (const a of o.points) {
+        assert(Math.abs(cfg.width / 2 + a.world[0] * f / -a.world[2] - a.x) < 1e-8);
+        assert(Math.abs(cfg.height / 2 - (a.world[1] - cfg.cameraHeight + .25) * f / -a.world[2] - a.y) < 1e-8);
+      }
+    });
+
+    test('V10-05: Two people crossing survive reversed detector order & missing frame', () => {
+      const tracker = new C.Tracker('P', 900);
+      const person = x => ({ class: 'person', bbox: [x, 0, 40, 80], score: .9 });
+      const step = (positions, time) => tracker.update(positions.map(person), time, { smooth: 1 });
+      step([0, 60], 0); step([15, 45], 100); step([], 200);
+      const tracks = step([15, 45], 300);
+      assert.equal(tracks.find(t => t.id === 'P1').bbox[0], 45);
+      assert.equal(tracks.find(t => t.id === 'P2').bbox[0], 15);
+    });
+
+    test('V10-06: Volumetric body mesh stays compact (<1500 verts) & rotation invariant', () => {
+      function makeP() {
+        const points = Array.from({ length: 17 }, () => ({ score: 0, world: [0, 0, -3] }));
+        for (const [i, p] of Object.entries({ 0:[0,1.7,-3],5:[-.2,1.4,-3],6:[.2,1.4,-3],7:[-.3,1.1,-3],8:[.3,1.1,-3],9:[-.3,.9,-3],10:[.3,.9,-3],11:[-.13,.9,-3],12:[.13,.9,-3],13:[-.13,.45,-3],14:[.13,.45,-3],15:[-.13,0,-3],16:[.13,0,-3] })) points[i] = { score: .95, world: p };
+        return { points };
+      }
+      const p = makeP(), full = R.humanMesh(p, cfg);
+      assert(full.vertices > 300 && full.vertices < 1500, `Vertices=${full.vertices}`);
+      const rotated = makeP();
+      for (const pt of rotated.points) { const [x, y, z] = pt.world; pt.world = [z + 3, y, -3 - x]; }
+      const mRot = R.humanMesh(rotated, cfg);
+      assert.equal(mRot.positions.length, full.positions.length);
+      assert(mRot.positions.every(Number.isFinite));
+    });
+
+    test('V10-07: Close-up shirt BodyPix silhouette survives missing hips without inventing legs', () => {
+      const c64 = { width: 64, height: 48, fov: 60, humanHeight: 1.7, cameraHeight: 1.3 };
+      const data = new Int8Array(64 * 48).fill(-1);
+      for (let y = 8; y < 25; y++) for (let x = 22; x < 43; x++) data[y * 64 + x] = 0;
+      for (let y = 23; y < 48; y++) for (let x = 5; x < 60; x++) data[y * 64 + x] = 12;
+      const k = Array.from({ length: 17 }, () => ({ x: 32, y: 48, score: 0 }));
+      for (const [i, x, y] of [[0, 32, 16], [1, 28, 13], [2, 36, 13], [3, 22, 16], [4, 42, 16]]) k[i] = { x, y, score: .95 };
+      const o = C.lift({ class: 'person', bbox: C.bboxFromPose(k), keypoints: k, has3D: false }, c64);
+      const m = R.humanMesh(o, { ...c64, bodyMask: { width: 64, height: 48, data } });
+      assert.equal(m.silhouette, true); assert(m.vertices > 500);
+      const faceOnly = { width: 64, height: 48, data: Int8Array.from(data, v => v === 12 ? -1 : v) };
+      assert.equal(R.visibleBodyMesh(o, faceOnly, c64), null);
+    });
+
+    // --- New V11 Deep Perception, Object & Room Completion Suite ---
+    test('V11-01: Close-up poseAgreement preserves GHUM 3D when legs/hips are outside frame', () => {
+      const a = Array.from({ length: 17 }, () => ({ x: 0, y: 0, score: .05 }));
+      const b = Array.from({ length: 17 }, () => ({ x: 0, y: 0, score: .05 }));
+      // Only face + shoulders visible (like webcam screenshot image(2).png)
+      for (const [i, x, y] of [[0, 320, 260], [1, 345, 235], [2, 295, 235], [3, 375, 250], [4, 265, 250], [5, 430, 390], [6, 210, 390]]) {
+        a[i] = { x, y, score: .92 };
+        b[i] = { x: x + 4, y: y - 3, score: .88 };
+      }
+      const err = C.poseAgreement(a, b);
+      assert(Number.isFinite(err) && err < .15, `Expected small agreement error, got ${err}`);
+    });
+
+    test('V11-02: 360° Human Viewpoint distinguishes Front, Oblique, Side Profile, and Back (Quay lưng)', () => {
+      const front = body3D('stand');
+      front[0] = { x: 320, y: 80, score: .95, local3D: { x: 0, y: -.72, z: -.08 } };
+      front[3] = { x: 345, y: 82, score: .92, local3D: { x: .07, y: -.72, z: 0 } };
+      front[4] = { x: 295, y: 82, score: .92, local3D: { x: -.07, y: -.72, z: 0 } };
+      const vpFront = C.analyzeHuman360({ keypoints: front }, cfg);
+      assert.equal(vpFront.facing, 'Chính diện');
+      assert(Math.abs(vpFront.bodyYaw) < 15);
+
+      // Side profile (-88°: left shoulder closer to camera -z, right shoulder farther +z)
+      const side = body3D('stand');
+      side[5] = { x: 325, y: 120, score: .95, local3D: { x: .01, y: -.5, z: -.20 } };
+      side[6] = { x: 315, y: 120, score: .85, local3D: { x: -.01, y: -.5, z: .20 } };
+      const vpSide = C.analyzeHuman360({ keypoints: side }, cfg);
+      assert(vpSide.facing.includes('profile'), `Expected profile, got ${vpSide.facing}`);
+      assert(vpSide.bodyYaw < -70);
+
+      // Back view (180°: left shoulder on image-left, nose hidden)
+      const back = body3D('stand');
+      back[0] = { x: 320, y: 80, score: .10, local3D: { x: 0, y: -.72, z: .08 } };
+      back[5] = { x: 280, y: 120, score: .95, local3D: { x: -.20, y: -.5, z: .01 } };
+      back[6] = { x: 360, y: 120, score: .95, local3D: { x: .20, y: -.5, z: -.01 } };
+      const vpBack = C.analyzeHuman360({ keypoints: back }, cfg);
+      assert.equal(vpBack.facing, 'Quay lưng');
+      assert(Math.abs(vpBack.bodyYaw) > 160);
+    });
+
+    test('V11-03: Side-turned webcam head (image(3).png geometry) recovers 3D Head Yaw & Basis', () => {
+      // Nose shifted left, left ear (index 3) exposed on screen-right, right ear (index 4) occluded
+      const k = Array.from({ length: 17 }, () => ({ x: 0, y: 0, score: 0 }));
+      k[0] = { x: 230, y: 295, score: .92 };
+      k[1] = { x: 252, y: 262, score: .90 };
+      k[2] = { x: 218, y: 260, score: .88 };
+      k[3] = { x: 345, y: 266, score: .94 }; // Left headphone ear cup visible
+      k[4] = { x: 210, y: 266, score: .12 }; // Right ear occluded
+      const vp = C.analyzeHuman360({ keypoints: k }, cfg);
+      assert(vp.headYaw < -30, `Expected negative headYaw for side turn, got ${vp.headYaw}`);
+      assert(vp.headBasis.forward[0] < -.45, `Expected head forward vector pointing screen-left, got ${vp.headBasis.forward}`);
+    });
+
+    test('V11-04: Upper-body 3D humanMesh reconstructs shoulders & chest when hips are out-of-frame', () => {
+      const k = Array.from({ length: 17 }, () => ({ x: 320, y: 600, inFrame: false, score: .05 }));
+      k[0] = { x: 320, y: 210, inFrame: true, score: .96, local3D: { x: 0, y: -.72, z: -.06 } };
+      k[1] = { x: 342, y: 190, inFrame: true, score: .95, local3D: { x: .03, y: -.75, z: -.06 } };
+      k[2] = { x: 298, y: 190, inFrame: true, score: .95, local3D: { x: -.03, y: -.75, z: -.06 } };
+      k[3] = { x: 368, y: 205, inFrame: true, score: .92, local3D: { x: .07, y: -.73, z: 0 } };
+      k[4] = { x: 272, y: 205, inFrame: true, score: .92, local3D: { x: -.07, y: -.73, z: 0 } };
+      k[5] = { x: 445, y: 360, inFrame: true, score: .91, local3D: { x: .20, y: -.50, z: 0 } };
+      k[6] = { x: 195, y: 360, inFrame: true, score: .91, local3D: { x: -.20, y: -.50, z: 0 } };
+      const bbox = C.expandedPersonBox(k, null, null, cfg);
+      assert(bbox[3] > 240, `Expected expanded upper-body bbox height > 240, got ${bbox[3]}`);
+      const lifted = C.lift({ class: 'person', has3D: true, keypoints: k, bbox }, cfg);
+      const mesh = R.humanMesh(lifted, cfg);
+      // Head + Neck + Nose + Upper Chest + 2 Clavicles > 180 vertices (far more than lollipop head!)
+      assert(mesh && mesh.vertices > 160, `Expected upper-body mesh > 160 vertices, got ${mesh?.vertices}`);
+      assert(mesh.positions.every(Number.isFinite));
+    });
+
+    test('V11-05: Temporal waving gesture (Đang vẫy tay) detected across tracker frames', () => {
+      const tracker = new C.Tracker('P', 1500);
+      const wristXs = [410, 445, 405, 448, 408, 446];
+      wristXs.forEach((wx, idx) => {
+        const k = body3D('stand');
+        k[9] = { x: wx, y: 75, score: .95, local3D: { x: .35, y: -.75, z: -.1 } }; // Left wrist raised above shoulder!
+        k[7] = { x: 390, y: 115, score: .95, local3D: { x: .28, y: -.55, z: -.05 } };
+        tracker.update([{ class: 'person', score: .95, keypoints: k, bbox: C.bboxFromPose(k) }], idx * 120, { smooth: .85 });
+      });
+      const vp = C.analyzeHuman360(tracker.tracks[0], cfg);
+      assert(vp.gestures.includes('Đang vẫy tay'), `Expected Đang vẫy tay, got ${JSON.stringify(vp.gestures)}`);
+    });
+
+    test('V11-06: Foreground object depth & WBF reject background wall behind hollow chair', () => {
+      const W = 20, H = 20, depths = new Float32Array(W * H).fill(4.2); // Far back wall at 4.2m
+      // Chair seat/frame occupies ~40% of central bbox at 1.8m while 60% sees through to 4.2m wall
+      for (let y = 6; y < 14; y++) for (let x = 6; x < 11; x++) depths[y * W + x] = 1.8;
+      const field = { width: W, height: H, depths };
+      const chair = { class: 'chair', score: .8, bbox: [160, 120, 320, 240] };
+      const zObj = C.sampleObjectDepth(field, chair, cfg);
+      assert(Math.abs(zObj - 1.8) < .05, `Expected chair foreground depth ~1.8, got ${zObj}`);
+
+      const fused = C.wbf([
+        { class: 'laptop', score: .62, bbox: [400, 200, 100, 60], tile: false },
+        { class: 'laptop', score: .70, bbox: [404, 198, 98, 62], tile: true }
+      ]);
+      assert.equal(fused.length, 1);
+      assert(fused[0].score > .70, 'Multi-source WBF should boost agreement confidence');
+    });
+
+    test('V11-07: Multi-wall corner RANSAC fits 2 perpendicular walls & inpaints occluded wall behind person', () => {
+      const W = 40, H = 30, positions = new Float32Array(W * H * 3), colors = new Float32Array(W * H * 3).fill(.45), uvs = new Float32Array(W * H * 2), depths = new Float32Array(W * H);
+      const map = new Uint16Array(W * H), indices = [];
+      const f = cfg.width / (2 * Math.tan(cfg.fov * Math.PI / 360));
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+        const i = y * W + x, u = x / (W - 1), v = y / (H - 1);
+        const rx = (u * cfg.width - cfg.width / 2) / f, ry = -(v * cfg.height - cfg.height / 2) / f;
+        // Corner room: left 15 columns are angled left wall (X = -1.2), right 25 columns are back wall (Z = -3.2)
+        let z = 3.2;
+        if (x < 15 && rx < -.05) z = Math.min(3.1, -1.05 / rx);
+        map[i] = 1; // wall
+        // Person stands in center [17..23, 8..25] at depth 1.6m occluding the back wall!
+        if (x >= 17 && x <= 23 && y >= 8 && y <= 25) { z = 1.6; map[i] = 2; }
+        positions.set([rx * z, cfg.cameraHeight + ry * z, -z], i * 3);
+        uvs.set([u, v], i * 2);
+        depths[i] = z;
+        if (x < W - 1 && y < H - 1) indices.push(i, i + W, i + 1, i + 1, i + W, i + W + 1);
+      }
+      const cloud = { count: W * H, width: W, height: H, positions, colors, uvs, depths, indices: Uint32Array.from(indices) };
+      const sem = { width: W, height: H, map, labels: ['unknown', 'wall', 'person'] };
+      R.sceneGeometry(cloud, sem, null, { ...cfg, inferRoomPlanes: true, completeRoom: true });
+
+      assert(cloud.structuralPlanes.length >= 2, `Expected >=2 corner walls fitted, got ${cloud.structuralPlanes.length}`);
+      assert(cloud.occludedMesh && cloud.occludedMesh.inpaintedCells > 100, 'Expected occluded wall behind person to be inpainted');
+      assert(cloud.occludedMesh.positions.every(Number.isFinite));
+      // Every inpainted vertex behind person (depth 1.6m) must sit near the back wall (~3.2m), NOT at 1.6m!
+      const occZs = [];
+      for (let i = 0; i < cloud.occludedMesh.count; i++) occZs.push(-cloud.occludedMesh.positions[i * 3 + 2]);
+      assert(Math.min(...occZs) > 1.75 && Math.max(...occZs) < 3.6, `Unexpected inpainted depth range: ${Math.min(...occZs)}..${Math.max(...occZs)}`);
+
+      // Dollhouse roomShell inward-normal check: every face normal must point toward room center!
+      const b = cloud.roomShell.bounds;
+      const roomCenter = [(b.leftX + b.rightX) / 2, (b.floorY + b.ceilY) / 2, (b.frontZ + b.backZ) / 2];
+      for (const face of cloud.roomShell.faces) {
+        const toCenter = roomCenter.map((c, j) => c - face.center[j]);
+        const d = face.normal[0] * toCenter[0] + face.normal[1] * toCenter[1] + face.normal[2] * toCenter[2];
+        assert(d > 0, `Room face ${face.name} normal does not point inward (dot=${d})`);
+      }
+    });
+
+    // --- V12 People Counting, Sitting Styles & Room Placement Suite ---
+    test('V12-01: dedupePeople keeps all distinct people, removes duplicates & PeopleCounter filters flicker', () => {
+      const mkP = (x, has3D, score) => {
+        const k = body3D('stand').map(p => ({ ...p, x: p.x - 320 + x }));
+        return { class: 'person', has3D, score, keypoints: k, bbox: [x - 45, 70, 90, 260] };
+      };
+      const raw = [
+        mkP(120, true, .95),   // Person 1 (GHUM 3D)
+        mkP(124, false, .82),  // Duplicate of Person 1 (MoveNet 2D)
+        mkP(320, true, .91),   // Person 2
+        { class: 'person', has3D: false, score: .75, bbox: [280, 75, 80, 240] }, // Nested detector box of Person 2
+        mkP(510, false, .88)   // Person 3
+      ];
+      const deduped = C.dedupePeople(raw);
+      assert.equal(deduped.length, 3, `Expected 3 unique people, got ${deduped.length}`);
+      assert.equal(deduped.filter(p => p.has3D).length, 2, 'Higher-quality 3D detections should win deduplication');
+
+      const counter = new C.PeopleCounter(1400);
+      assert.equal(counter.push(3, 0), 3);
+      assert.equal(counter.push(3, 200), 3);
+      assert.equal(counter.push(2, 400), 3, 'Single-frame drop must not flicker count');
+      assert.equal(counter.push(3, 600), 3);
+      counter.push(4, 1500);
+      counter.push(4, 1700);
+      assert.equal(counter.push(4, 1900), 4, 'Sustained new count should update smoothly');
+    });
+
+    test('V12-02: Frontal seated & thigh-only 2D poses classify as sitting (never standing)', () => {
+      // Frontal seated: thighs foreshortened pointing at camera, 2D knees ~180°
+      const frontSit = Array.from({ length: 17 }, () => ({ x: 0, y: 0, score: 0 }));
+      for (const [s, h, n, a, x] of [[5, 11, 13, 15, 290], [6, 12, 14, 16, 350]]) {
+        frontSit[s] = { x, y: 120, score: .92 };
+        frontSit[h] = { x, y: 220, score: .92 }; // torso = 100
+        frontSit[n] = { x, y: 248, score: .90 }; // foreshortened thigh = 28 < 50
+        frontSit[a] = { x, y: 330, score: .90 }; // shin = 82 > 35
+      }
+      assert.equal(C.posture(frontSit).support, 'sitting', 'Frontal seated person must not be misread as standing');
+
+      // Thigh-only seated (shins hidden behind desk)
+      const thighOnly = frontSit.map(p => ({ ...p }));
+      thighOnly[15].score = thighOnly[16].score = .08;
+      assert.equal(C.posture(thighOnly).support, 'sitting');
+    });
+
+    test('V12-03: 3D sitting styles distinguish upright, forward lean, recline, crossed legs, and floor sitting', () => {
+      const upright = C.posture(body3D('sit'));
+      assert.equal(upright.support, 'sitting');
+      assert(upright.label.includes('thẳng lưng'), `Got ${upright.label}`);
+
+      const recline = C.posture(body3D('recline'));
+      assert.equal(recline.support, 'sitting');
+      assert(recline.label.includes('ngả lưng'), `Got ${recline.label}`);
+
+      // Forward leaning sitting (typing at desk)
+      const fwd = body3D('sit');
+      fwd[5].local3D.z = -.26; fwd[6].local3D.z = -.26;
+      const resFwd = C.posture(fwd);
+      assert.equal(resFwd.support, 'sitting');
+      assert(resFwd.label.includes('cúi về trước'), `Got ${resFwd.label}`);
+
+      // Crossed legs sitting
+      const cross = body3D('sit');
+      cross[15].local3D.x = -.15; cross[16].local3D.x = .15;
+      const resCross = C.posture(cross);
+      assert.equal(resCross.support, 'sitting');
+      assert.equal(resCross.style.legs, 'bắt chéo chân');
+
+      // Floor sitting (hips near ankle height, knees horizontal)
+      const floorK = body3D('sit');
+      floorK[13].local3D = { x: .30, y: -.02, z: -.36 };
+      floorK[14].local3D = { x: -.30, y: -.02, z: -.36 };
+      floorK[15].local3D = { x: -.06, y: .04, z: -.44 };
+      floorK[16].local3D = { x: .06, y: .04, z: -.44 };
+      const resFloor = C.posture(floorK);
+      assert.equal(resFloor.support, 'sitting');
+      assert.equal(resFloor.style.seat, 'floor');
+      assert(resFloor.label.includes('Ngồi bệt'), `Got ${resFloor.label}`);
+    });
+
+    test('V12-04: contextualPosture recognizes occluded sitting on chair/desk & proxySkeleton builds box-only person', () => {
+      const k = body3D('hidden');
+      const p = C.lift({ class: 'person', id: 'P1', has3D: true, keypoints: k, bbox: [240, 80, 140, 260], posture: C.posture(k) }, cfg);
+      assert.equal(p.posture.support, 'unknown');
+      const chair = C.lift({ class: 'chair', id: 'O1', score: .92, bbox: [245, 220, 130, 150] }, cfg);
+      const desk = C.lift({ class: 'dining table', id: 'O2', score: .90, bbox: [220, 250, 220, 110] }, cfg);
+      const ctxP = C.contextualPosture(p, { objects: [chair, desk], floorReliable: true, headY: 1.15, humanHeight: 1.7 });
+      assert.equal(ctxP.support, 'sitting');
+      assert.equal(ctxP.supportSource, 'context');
+      assert.equal(ctxP.seatId, 'O1');
+
+      const boxOnly = C.lift({ class: 'person', id: 'P2', score: .85, bbox: [440, 180, 95, 130] }, cfg);
+      const proxy = R.proxySkeleton(boxOnly, cfg, true);
+      assert.equal(proxy.proxy, true);
+      assert.equal(proxy.posture.support, 'sitting');
+      assert.equal(proxy.points.length, 17);
+      const mesh = R.humanMesh(proxy, cfg);
+      assert(mesh && mesh.vertices > 200 && mesh.positions.every(Number.isFinite));
+    });
+
+    test('V12-05: placeInRoom seats people on chairs/inferred seats on the floor and grounds floor-sitters without fake chairs', () => {
+      const room = { bounds: { leftX: -2.4, rightX: 2.4, floorY: 0, ceilY: 2.7, frontZ: -.15, backZ: -3.8 } };
+      // Person 1 sitting on visible chair O1
+      const k1 = body3D('sit');
+      const p1 = C.lift({ class: 'person', id: 'P1', has3D: true, keypoints: k1, bbox: C.bboxFromPose(k1), posture: C.posture(k1) }, cfg);
+      const o1 = C.lift({ class: 'chair', id: 'O1', name: 'Ghế', score: .94, bbox: [265, 210, 115, 145] }, cfg);
+      p1.posture = C.contextualPosture(p1, { objects: [o1] });
+
+      // Person 2 sitting with NO visible chair -> should create inferred chair P2-G resting on floorY = 0
+      const k2 = body3D('sit').map(pt => ({ ...pt, x: pt.x + 140 }));
+      const p2 = C.lift({ class: 'person', id: 'P2', has3D: true, keypoints: k2, bbox: C.bboxFromPose(k2), posture: C.posture(k2) }, cfg);
+      p2.posture = C.contextualPosture(p2, { objects: [o1] });
+
+      // Person 3 sitting on the floor -> must NOT get an inferred chair
+      const k3 = body3D('sit').map(pt => ({ ...pt, x: pt.x - 150 }));
+      k3[13].local3D = { x: .30, y: -.02, z: -.36 }; k3[14].local3D = { x: -.30, y: -.02, z: -.36 };
+      k3[15].local3D = { x: -.06, y: .04, z: -.44 }; k3[16].local3D = { x: .06, y: .04, z: -.44 };
+      const p3 = C.lift({ class: 'person', id: 'P3', has3D: true, keypoints: k3, bbox: C.bboxFromPose(k3), posture: C.posture(k3) }, cfg);
+      p3.posture = C.contextualPosture(p3, { objects: [o1] });
+
+      const placed = R.placeInRoom([p1, p2, p3, o1], cfg, room);
+      const rp1 = placed.find(x => x.id === 'P1');
+      const rp2 = placed.find(x => x.id === 'P2');
+      const rp3 = placed.find(x => x.id === 'P3');
+      const ro1 = placed.find(x => x.id === 'O1');
+      const inferred = placed.find(x => x.id === 'P2-G');
+
+      assert.equal(ro1.y, 0, 'Chair O1 must stand on floor');
+      assert.equal(rp1.seatedOn, 'O1', 'P1 must be seated on O1');
+      assert(inferred && inferred.inferredSeat && inferred.y === 0, 'P2 without visible chair should get floor-grounded inferred chair P2-G');
+      assert.equal(rp2.seatedOn, 'P2-G');
+      assert(!placed.some(x => x.id === 'P3-G'), 'Floor-sitting P3 must not get a fake chair');
+      assert(rp3.placement === 'ngồi trên sàn');
+    });
+
+    test('V12-06: placeInRoom keeps people/furniture inside room walls and places laptop on table', () => {
+      const room = { bounds: { leftX: -2.2, rightX: 2.2, floorY: 0, ceilY: 2.7, frontZ: -.15, backZ: -3.5 } };
+      const k = body3D('sit');
+      const p = C.lift({ class: 'person', id: 'P1', has3D: true, keypoints: k, bbox: C.bboxFromPose(k), posture: C.posture(k) }, cfg);
+      // Force person behind back wall (-4.6 < -3.5)
+      p.z = -4.6; p.points.forEach(pt => pt.world[2] -= 2.2);
+      const table = C.lift({ class: 'dining table', id: 'O2', name: 'Bàn', score: .92, bbox: [360, 240, 180, 110] }, cfg);
+      const laptop = C.lift({ class: 'laptop', id: 'O3', name: 'Laptop', score: .90, bbox: [405, 220, 80, 48] }, cfg);
+      laptop.depth = table.depth;
+
+      const placed = R.placeInRoom([p, table, laptop], cfg, room);
+      const rp = placed.find(x => x.id === 'P1');
+      const rTable = placed.find(x => x.id === 'O2');
+      const rLaptop = placed.find(x => x.id === 'O3');
+      assert(rp.z >= room.bounds.backZ + .20, `Person must stay inside back wall, got z=${rp.z}`);
+      assert(Math.abs(rLaptop.y - (rTable.y + rTable.h)) < 1e-6, 'Laptop must rest on top of the dining table');
+    });
+
+    // --- V13 Physical Sanity, Anti-Floating, Chair Yaw, Crossed-Leg & Anti-Pitting Suite ---
+    test('V13-01: Seated person never sits below chair, chair height stays physical & matches side-profile yaw', () => {
+      const room = { bounds: { leftX: -2.4, rightX: 2.4, floorY: 0, ceilY: 2.7, frontZ: -.15, backZ: -4.2 } };
+      const k = body3D('sit');
+      // Rotate 90° side profile (shoulders along Z)
+      k[5].local3D = { x: 0, y: -.5, z: -.20 }; k[6].local3D = { x: 0, y: -.5, z: .20 };
+      const p = C.lift({ class: 'person', id: 'P1', has3D: true, keypoints: k, bbox: C.bboxFromPose(k), posture: C.posture(k) }, cfg);
+      // Artificially drop person hips BELOW chair height (-0.25) and inflate chair to 2.5m tall!
+      p.y = -.25; p.points.forEach(pt => pt.world[1] -= .75);
+      const chair = C.lift({ class: 'chair', id: 'O1', name: 'Ghế', score: .94, bbox: [265, 140, 115, 240] }, cfg);
+      chair.h = 2.5;
+      p.posture = C.contextualPosture(p, { objects: [chair] });
+      const placed = R.placeInRoom([p, chair], cfg, room);
+      const rp = placed.find(x => x.id === 'P1'), ro = placed.find(x => x.id === 'O1');
+      const hipY = (rp.points[11].world[1] + rp.points[12].world[1]) / 2;
+      const seatTop = ro.y + ro.h * C.SEAT_FRAC.chair;
+      assert(ro.h <= 1.0 && ro.h >= .75, `Chair height must stay realistic, got ${ro.h}`);
+      assert(hipY >= seatTop + .02, `Person hipY (${hipY}) must NEVER be below chair seat (${seatTop})`);
+      assert(Math.abs(ro.yaw) > 1.0, `Side-profile chair yaw must follow person yaw, got ${ro.yaw}`);
+    });
+
+    test('V13-02: Leaked-depth laptop snaps onto table & lone floating laptop gets floor-grounded inferred desk', () => {
+      const room = { bounds: { leftX: -2.4, rightX: 2.4, floorY: 0, ceilY: 2.7, frontZ: -.15, backZ: -4.5 } };
+      const desk = C.lift({ class: 'dining table', id: 'O2', name: 'Bàn', score: .90, bbox: [180, 260, 180, 140] }, cfg);
+      desk.z = -2.4; desk.depth = 2.4; desk.h = 1.4;
+      // Laptop sitting ABOVE desk top edge in 2D with wall-leaked depth Z=-4.3 and huge width 1.05m!
+      const lap1 = C.lift({ class: 'laptop', id: 'O3', name: 'Laptop', score: .85, bbox: [220, 200, 90, 58] }, cfg);
+      lap1.z = -4.3; lap1.depth = 4.3; lap1.w = 1.05; lap1.y = .95;
+
+      // Second lone laptop floating in mid-air with NO detected desk nearby
+      const lap2 = C.lift({ class: 'laptop', id: 'O9', name: 'Laptop', score: .85, bbox: [500, 190, 80, 50] }, cfg);
+      lap2.x = 1.4; lap2.y = .85; lap2.z = -2.2;
+
+      const placed = R.placeInRoom([desk, lap1, lap2], cfg, room);
+      const rDesk = placed.find(x => x.id === 'O2');
+      const rLap1 = placed.find(x => x.id === 'O3');
+      const rLap2 = placed.find(x => x.id === 'O9');
+      const infDesk = placed.find(x => x.id === 'O9-T');
+      assert(rDesk.h <= .84, `Desk height should clamp realistically, got ${rDesk.h}`);
+      assert(rLap1.w <= .44, `Laptop width should clamp realistically, got ${rLap1.w}`);
+      assert(Math.abs(rLap1.y - (rDesk.y + rDesk.h)) < 1e-6, 'Leaked-depth laptop must snap onto desk top');
+      assert(Math.abs(rLap1.z - rDesk.z) <= rDesk.d * .5, `Laptop Z (${rLap1.z}) must stay on desk Z (${rDesk.z})`);
+      assert(infDesk && infDesk.inferredTable && infDesk.y === 0, 'Floating laptop with no desk must create grounded inferred desk');
+      assert(Math.abs(rLap2.y - (infDesk.y + infDesk.h)) < 1e-6, 'Lone laptop must rest strictly on its inferred desk');
+    });
+
+    test('V13-03: Oblique crossed-leg sitting classifies as sitting & desk overrides false floor-sitting', () => {
+      // Oblique figure-4 crossed leg: left leg sloped slightly, right leg horizontal with ankle near left knee
+      const k = body3D('sit');
+      k[13].local3D = { x: .18, y: .22, z: -.24 }; // left knee sloped downward (not strictly horizontal)
+      k[15].local3D = { x: .16, y: .60, z: -.18 }; // left ankle down
+      k[14].local3D = { x: -.12, y: .04, z: -.40 }; // right thigh horizontal
+      k[16].local3D = { x: .12, y: .16, z: -.28 }; // right ankle resting on left knee
+      const res = C.posture(k);
+      assert.equal(res.support, 'sitting', `Expected sitting for oblique crossed-leg, got ${res.support}`);
+      assert.equal(res.style.legs, 'bắt chéo chân');
+
+      // Student seated behind a desk whose ankles drifted up near hips must NOT become floor-sitting!
+      const floorLike = body3D('sit');
+      floorLike[13].local3D = { x: .20, y: -.02, z: -.36 }; floorLike[14].local3D = { x: -.20, y: -.02, z: -.36 };
+      floorLike[15].local3D = { x: .18, y: .04, z: -.40 }; floorLike[16].local3D = { x: -.18, y: .04, z: -.40 };
+      const student = C.lift({ class: 'person', id: 'P3', has3D: true, keypoints: floorLike, bbox: [240, 120, 140, 220], posture: C.posture(floorLike) }, cfg);
+      const schoolDesk = C.lift({ class: 'desk', id: 'S2', name: 'Bàn', score: .80, bbox: [210, 230, 220, 140] }, cfg);
+      const ctxStudent = C.contextualPosture(student, { objects: [schoolDesk] });
+      assert.equal(ctxStudent.support, 'sitting');
+      assert.equal(ctxStudent.style.seat, 'chair', 'Student behind desk must be chair-seated, not floor-sitting');
+    });
+
+    test('V13-04: Envelope stitching keeps window-in-wall continuous & rescueBodyPixPeople recovers edge person', () => {
+      // Wall with embedded windowpane + foreground chair + person: no black canyon around window, chair & person cleanly inpainted
+      const W = 36, H = 28, positions = new Float32Array(W * H * 3), colors = new Float32Array(W * H * 3).fill(.5), uvs = new Float32Array(W * H * 2), depths = new Float32Array(W * H);
+      const map = new Uint16Array(W * H), indices = [];
+      const f = cfg.width / (2 * Math.tan(cfg.fov * Math.PI / 360));
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+        const i = y * W + x, u = x / (W - 1), v = y / (H - 1);
+        const rx = (u * cfg.width - cfg.width / 2) / f, ry = -(v * cfg.height - cfg.height / 2) / f;
+        let z = 3.2; map[i] = 1; // wall
+        if (x >= 4 && x <= 10 && y >= 4 && y <= 14) { z = 3.22; map[i] = 2; } // windowpane coplanar with wall
+        if (x >= 16 && x <= 22 && y >= 8 && y <= 24) { z = 1.6; map[i] = 3; } // person
+        positions.set([rx * z, cfg.cameraHeight + ry * z, -z], i * 3);
+        uvs.set([u, v], i * 2); depths[i] = z;
+        if (x < W - 1 && y < H - 1) indices.push(i, i + W, i + 1, i + 1, i + W, i + W + 1);
+      }
+      const cloud = { count: W * H, width: W, height: H, positions, colors, uvs, depths, indices: Uint32Array.from(indices) };
+      R.sceneGeometry(cloud, { width: W, height: H, map, labels: ['unknown', 'wall', 'windowpane', 'person'] }, null, { ...cfg, inferRoomPlanes: true, completeRoom: true });
+      // Verify triangles stitch seamlessly across wall <-> windowpane boundary!
+      let stitchedBoundary = 0;
+      for (let n = 0; n < cloud.indices.length; n += 3) {
+        const ls = [map[cloud.indices[n]], map[cloud.indices[n + 1]], map[cloud.indices[n + 2]]];
+        if (ls.includes(1) && ls.includes(2)) stitchedBoundary++;
+      }
+      assert(stitchedBoundary > 10, `Wall-window envelope should stitch without cracks, got ${stitchedBoundary}`);
+
+      // BodyPix edge person rescue
+      const bw = 64, bh = 48, data = new Int8Array(bw * bh).fill(-1);
+      for (let y = 12; y < 44; y++) for (let x = 52; x < 64; x++) data[y * bw + x] = y < 20 ? 0 : 12;
+      const rescued = R.rescueBodyPixPeople({ width: bw, height: bh, data }, [{ bbox: [40, 80, 120, 260] }], cfg);
+      assert.equal(rescued.length, 1, 'Expected BodyPix edge-cropped person to be rescued');
+      assert(rescued[0].bbox[0] > 480, `Expected rescued person on right edge, got x=${rescued[0].bbox[0]}`);
+    });
+
+    // --- V14 Manhattan Rectification, Back-View Head Sanity & Table/Window Cohesion ---
+    test('V14-01: Back-view head never hallucinates 80° side turn & Manhattan rectification levels tilted wall/floor inside room box', () => {
+      // Back-view person where BlazePose hallucinates a visible nose behind the ears
+      const k = body3D('stand');
+      k[5] = { x: 280, y: 120, score: .95, local3D: { x: -.20, y: -.5, z: .01 } };
+      k[6] = { x: 360, y: 120, score: .95, local3D: { x: .20, y: -.5, z: -.01 } };
+      k[3] = { x: 295, y: 78, score: .90, local3D: { x: -.075, y: -.74, z: 0 } };
+      k[4] = { x: 345, y: 78, score: .90, local3D: { x: .075, y: -.74, z: 0 } };
+      k[0] = { x: 320, y: 80, score: .65, local3D: { x: 0, y: -.74, z: .08 } }; // nose behind ears (+Z)
+      const vp = C.analyzeHuman360({ keypoints: k }, cfg);
+      assert.equal(vp.facing, 'Quay lưng');
+      assert(Math.abs(vp.headYaw) > 135, `Back-view headYaw must stay in back hemisphere, got ${vp.headYaw}`);
+
+      // Tilted 15° camera room cloud -> Manhattan rectification makes floor [0,1,0] and back wall vertical ny=0
+      const W = 32, H = 24, positions = new Float32Array(W * H * 3), colors = new Float32Array(W * H * 3).fill(.5), uvs = new Float32Array(W * H * 2), depths = new Float32Array(W * H);
+      const map = new Uint16Array(W * H), indices = [];
+      const pitch = 15 * Math.PI / 180, cp = Math.cos(pitch), sp = Math.sin(pitch);
+      const f = cfg.width / (2 * Math.tan(cfg.fov * Math.PI / 360));
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+        const i = y * W + x, u = x / (W - 1), v = y / (H - 1);
+        const rx = (u * cfg.width - cfg.width / 2) / f, ry = -(v * cfg.height - cfg.height / 2) / f;
+        let wx, wy, wz;
+        if (y > H * .62) { const t = Math.min(3.5, cfg.cameraHeight / Math.max(.1, -ry)); wx = rx * t; wy = 0; wz = -t; map[i] = 2; }
+        else { wx = rx * 3.4; wy = cfg.cameraHeight + ry * 3.4; wz = -3.4; map[i] = 1; }
+        // Tilt into pitched camera coordinates
+        const dy = wy - cfg.cameraHeight;
+        const py = cfg.cameraHeight + dy * cp - wz * sp;
+        const pz = dy * sp + wz * cp;
+        positions.set([wx, py, pz], i * 3); uvs.set([u, v], i * 2); depths[i] = Math.max(.3, -pz);
+        if (x < W - 1 && y < H - 1) indices.push(i, i + W, i + 1, i + 1, i + W, i + W + 1);
+      }
+      const cloud = { count: W * H, width: W, height: H, positions, colors, uvs, depths, indices: Uint32Array.from(indices) };
+      R.sceneGeometry(cloud, { width: W, height: H, map, labels: ['unknown', 'wall', 'floor'] }, null, { ...cfg, inferRoomPlanes: true, completeRoom: true });
+      const wallPl = cloud.structuralPlanes.find(p => p.label === 'wall');
+      const floorPl = cloud.structuralPlanes.find(p => p.label === 'floor');
+      assert(wallPl && Math.abs(wallPl.normal[1]) < 1e-4, `Rectified wall must be strictly vertical, got ny=${wallPl?.normal?.[1]}`);
+      assert(floorPl && Math.abs(floorPl.normal[1] - 1) < 1e-4, `Rectified floor must be strictly horizontal, got normal=${floorPl?.normal}`);
+      const b = cloud.roomShell.bounds;
+      for (let i = 0; i < cloud.count; i++) {
+        assert(cloud.positions[i * 3 + 1] >= b.floorY - 1e-5 && cloud.positions[i * 3 + 2] >= b.backZ - 1e-5);
+      }
+    });
+
+    test('V14-02: Window snaps flush to wall, seated person pushed outside table footprint & desk-occluded legs synthesized', () => {
+      const room = { bounds: { leftX: -2.2, rightX: 2.2, floorY: 0, ceilY: 2.7, frontZ: -.15, backZ: -3.8 } };
+      const k = body3D('hidden');
+      const p = C.lift({ class: 'person', id: 'P2', has3D: true, keypoints: k, bbox: [250, 120, 140, 220], posture: C.posture(k) }, cfg);
+      const table = C.lift({ class: 'dining table', id: 'O2', name: 'Bàn', score: .92, bbox: [210, 230, 240, 130] }, cfg);
+      table.x = 0; table.z = -2.6; table.w = 1.6; table.d = 1.0;
+      p.x = 0; p.z = -2.6; // Force seated person inside wooden table footprint!
+      p.points.forEach(pt => { pt.world[0] = 0; pt.world[2] = -2.6; });
+      p.posture = C.contextualPosture(p, { objects: [table], floorReliable: true, headY: 1.15, humanHeight: 1.7 });
+      const win = C.lift({ class: 'windowpane', id: 'S1', name: 'Cửa sổ', score: .75, bbox: [10, 80, 90, 220] }, cfg);
+      win.x = -1.7; win.z = -2.4;
+
+      const placed = R.placeInRoom([p, table, win], cfg, room);
+      const rp = placed.find(x => x.id === 'P2'), rt = placed.find(x => x.id === 'O2'), rw = placed.find(x => x.id === 'S1');
+      assert(Math.abs(rw.x - (room.bounds.leftX + .05)) < 1e-5 && Math.abs(rw.yaw - Math.PI / 2) < 1e-5, 'Left-wall window must snap flush onto left wall with 90° yaw');
+      assert(rp.z <= rt.z - rt.d * .45, `Seated person facing camera must be pushed cleanly behind table back edge, got p.z=${rp.z} vs t.z=${rt.z}`);
+      assert(rp.points[13].score >= .45 && rp.points[15].score >= .45, 'Confirmed desk-occluded sitter should have grounded seated knees & ankles');
+    });
+
+    // --- V15 Strict Zero-Penetration (Chair/Table/Wall) & Floor-Contact Depth Suite ---
+    test('V15-01: Reclined sitter never pierces chair backrest & thighs stay strictly above seat cushion', () => {
+      const room = { bounds: { leftX: -2.4, rightX: 2.4, floorY: 0, ceilY: 2.7, frontZ: -.15, backZ: -4.2 } };
+      const k = body3D('recline'); // shoulders leaned +0.30m back!
+      const p = C.lift({ class: 'person', id: 'P1', has3D: true, keypoints: k, bbox: C.bboxFromPose(k), posture: C.posture(k) }, cfg);
+      const chair = C.lift({ class: 'chair', id: 'O1', name: 'Ghế', score: .94, bbox: [265, 210, 115, 150] }, cfg);
+      p.posture = C.contextualPosture(p, { objects: [chair] });
+      const placed = R.placeInRoom([p, chair], cfg, room);
+      const rp = placed.find(x => x.id === 'P1'), ro = placed.find(x => x.id === 'O1');
+      const hipY = (rp.points[11].world[1] + rp.points[12].world[1]) / 2;
+      const seatTop = ro.y + ro.h * C.SEAT_FRAC.chair;
+      const fx = Math.sin(ro.yaw || 0), fz = Math.cos(ro.yaw || 0);
+      const shoFwd = Math.min(rp.points[5].world[0] * fx + rp.points[5].world[2] * fz, rp.points[6].world[0] * fx + rp.points[6].world[2] * fz);
+      const backrestFace = (ro.x * fx + ro.z * fz) - ro.d * .40;
+      assert(hipY >= seatTop + .075, `Thighs/hips (${hipY.toFixed(3)}) must clear seat top (${seatTop.toFixed(3)}) by >= 7.5cm`);
+      assert(backrestFace <= shoFwd - .10, `Chair backrest (${backrestFace.toFixed(3)}) must stay behind reclined shoulders (${shoFwd.toFixed(3)})`);
+    });
+
+    test('V15-02: Zero joints or chair corners ever pierce room walls & torso+chair never overlaps table AABB', () => {
+      const room = { bounds: { leftX: -1.8, rightX: 1.8, floorY: 0, ceilY: 2.7, frontZ: -.15, backZ: -3.2 } };
+      const k = body3D('sit');
+      const p = C.lift({ class: 'person', id: 'P1', has3D: true, keypoints: k, bbox: C.bboxFromPose(k), posture: C.posture(k) }, cfg);
+      // Force person right through back & left walls!
+      p.x = -2.3; p.z = -3.8; p.points.forEach(pt => { pt.world[0] -= 2.3; pt.world[2] -= 1.6; });
+      const table = C.lift({ class: 'dining table', id: 'O2', name: 'Bàn', score: .92, bbox: [120, 240, 220, 120] }, cfg);
+      table.x = -1.2; table.z = -2.4; table.w = 1.1; table.d = .8;
+      const placed = R.placeInRoom([p, table], cfg, room);
+      const rp = placed.find(x => x.id === 'P1'), st = placed.find(x => x.id === 'P1-G'), rt = placed.find(x => x.id === 'O2');
+      for (const q of rp.points) {
+        if (q.score < .42) continue;
+        assert(q.world[0] >= room.bounds.leftX && q.world[0] <= room.bounds.rightX, `Joint X=${q.world[0]} pierced side wall`);
+        assert(q.world[2] >= room.bounds.backZ && q.world[2] <= room.bounds.frontZ, `Joint Z=${q.world[2]} pierced back/front wall`);
+      }
+      assert(st.x - st.w / 2 >= room.bounds.leftX && st.z - st.d / 2 >= room.bounds.backZ, 'Chair corner must stay strictly inside room walls');
+      const torsoX = (rp.points[5].world[0] + rp.points[6].world[0] + rp.points[11].world[0] + rp.points[12].world[0]) / 4;
+      const torsoZ = (rp.points[5].world[2] + rp.points[6].world[2] + rp.points[11].world[2] + rp.points[12].world[2]) / 4;
+      const insideTable = Math.abs(torsoX - rt.x) < rt.w / 2 && Math.abs(torsoZ - rt.z) < rt.d / 2;
+      assert(!insideTable, 'Person torso must never overlap table footprint');
+    });
+
+    test('V15-03: Floor-contact ray depth places foreground rug floor-sitter strictly in front of farther sofa', () => {
+      const room = { bounds: { leftX: -2.6, rightX: 2.6, floorY: 0, ceilY: 2.8, frontZ: -.15, backZ: -6.2 }, confirmed: { floor: true }, camPitch: 0 };
+      const kFloor = body3D('sit');
+      kFloor[13].local3D = { x: .30, y: -.02, z: -.36 }; kFloor[14].local3D = { x: -.30, y: -.02, z: -.36 };
+      kFloor[15].local3D = { x: -.06, y: .04, z: -.44 }; kFloor[16].local3D = { x: .06, y: .04, z: -.44 };
+      // Woman on foreground rug touches floor near bottom of image (y = 452 / 480 -> floorRayZ ~ -3.4m)
+      kFloor[15].y = 452; kFloor[16].y = 452; kFloor[13].y = 435; kFloor[14].y = 435;
+      const p1 = C.lift({ class: 'person', id: 'P1', has3D: true, keypoints: kFloor, bbox: [250, 280, 140, 172], posture: C.posture(kFloor) }, cfg);
+      // Simulate monocular depth error putting P1 too far behind sofa (Z = -4.6 vs Sofa Z = -3.8)
+      p1.z = -4.6; p1.depth = 4.6; p1.points.forEach(pt => pt.world[2] = -4.6);
+      // Sofa legs touch floor higher up in image (y = 385 / 480 -> floorRayZ ~ -5.0m, physically farther!)
+      const sofa = C.lift({ class: 'couch', id: 'S1', name: 'Sofa', score: .85, bbox: [20, 235, 240, 150] }, cfg);
+      sofa.z = -3.8; sofa.depth = 3.8;
+
+      const placed = R.placeInRoom([p1, sofa], cfg, room);
+      const rp1 = placed.find(x => x.id === 'P1'), rSofa = placed.find(x => x.id === 'S1');
+      assert(rp1.z > rSofa.z, `Foreground rug sitter (${rp1.z.toFixed(2)}) must be strictly closer than farther sofa (${rSofa.z.toFixed(2)})`);
+    });
+
+    // --- V16 Scene Graph Linking, Real Photo Visual Sampling & Semantic Recall Suite ---
+    test('V16-01: buildSceneGraph links seated_on, working_at, using, supported_by, looking_at & mounted_on accurately', () => {
+      const room = { bounds: { leftX: -2.4, rightX: 2.4, floorY: 0, ceilY: 2.7, frontZ: -.15, backZ: -3.8 } };
+      const k1 = body3D('sit');
+      const p1 = C.lift({ class: 'person', id: 'P1', name: 'Người', has3D: true, keypoints: k1, bbox: C.bboxFromPose(k1), posture: C.posture(k1) }, cfg);
+      p1.x = 0; p1.z = -2.6; p1.yaw = 0;
+      p1.points.forEach(pt => { pt.world[0] = pt.world[0] * .2; pt.world[2] = -2.6; });
+      p1.points[9].world = [.15, .82, -2.05]; p1.points[10].world = [-.15, .82, -2.05];
+      p1.viewpoint = { facing: 'Chính diện', bodyYaw: 0, headYaw: 0, headBasis: { forward: [0, 0, 1], right: [1, 0, 0], up: [0, 1, 0] } };
+
+      const chair = C.lift({ class: 'chair', id: 'O1', name: 'Ghế', score: .92, bbox: [265, 210, 115, 150] }, cfg);
+      chair.x = 0; chair.z = -2.6;
+      const desk = C.lift({ class: 'desk', id: 'O2', name: 'Bàn làm việc', score: .92, bbox: [210, 240, 220, 120] }, cfg);
+      desk.x = 0; desk.z = -2.0; desk.w = 1.2; desk.d = .65; desk.h = .75;
+      const laptop = C.lift({ class: 'laptop', id: 'O3', name: 'Laptop', score: .90, bbox: [285, 225, 70, 42] }, cfg);
+      laptop.x = 0; laptop.z = -2.0; laptop.y = .75;
+      const painting = C.lift({ class: 'painting', id: 'S1', name: 'Tranh ảnh', score: .80, bbox: [250, 40, 120, 80] }, cfg);
+      painting.x = 0; painting.z = -3.6; painting.y = 1.4;
+
+      // Second person P2 standing in front facing P1 (gaze target!)
+      const k2 = body3D('stand');
+      const p2 = C.lift({ class: 'person', id: 'P2', name: 'Người', has3D: true, keypoints: k2, bbox: [270, 90, 90, 260], posture: C.posture(k2) }, cfg);
+      p2.x = 0; p2.z = -1.0; p2.yaw = Math.PI;
+      p2.points.forEach(pt => { pt.world[0] = 0; pt.world[2] = -1.0; });
+      p2.viewpoint = { facing: 'Quay lưng', bodyYaw: 180, headYaw: 180, headBasis: { forward: [0, 0, -1], right: [-1, 0, 0], up: [0, 1, 0] } };
+
+      p1.posture = C.contextualPosture(p1, { objects: [chair, desk] });
+      const placed = R.placeInRoom([p1, p2, chair, desk, laptop, painting], cfg, room);
+      const graph = C.buildSceneGraph(placed, room);
+      const hasRel = (from, rel, to) => graph.edges.some(e => e.from === from && e.relation === rel && (!to || e.to === to));
+      assert(hasRel('P1', 'seated_on', 'O1'), 'Expected P1 seated_on O1');
+      assert(hasRel('P1', 'working_at', 'O2'), 'Expected P1 working_at O2');
+      assert(hasRel('P1', 'using', 'O3'), 'Expected P1 using O3');
+      assert(hasRel('O3', 'supported_by', 'O2'), 'Expected O3 supported_by O2');
+      assert(hasRel('P1', 'looking_at', 'P2') || hasRel('P2', 'looking_at', 'P1'), 'Expected gaze link between P1 and P2');
+      assert(hasRel('S1', 'mounted_on'), 'Expected wall painting S1 mounted_on room wall');
+    });
+
+    test('V16-02: sampleVisualAppearance extracts real RGB & clothing palette and humanMesh emits finite vertex colors', () => {
+      const W = 640, H = 480;
+      const rgba = new Uint8ClampedArray(W * H * 4);
+      // Paint bright crimson shirt band (y=120..240), navy blue pants band (y=240..390), warm skin head (y=60..120), emerald chair (x=420..540)
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+        const off = (y * W + x) * 4;
+        let r = 200, g = 195, b = 185;
+        if (x >= 250 && x <= 390) {
+          if (y >= 40 && y < 78) { r = 45; g = 35; b = 30; }
+          else if (y >= 78 && y < 120) { r = 220; g = 175; b = 145; }
+          else if (y >= 120 && y < 212) { r = 205; g = 42; b = 48; }
+          else if (y >= 212 && y < 400) { r = 35; g = 68; b = 155; }
+        } else if (x >= 420 && x <= 540 && y >= 220 && y <= 360) {
+          r = 45; g = 165; b = 95;
+        }
+        rgba[off] = r; rgba[off + 1] = g; rgba[off + 2] = b; rgba[off + 3] = 255;
+      }
+      const k = body3D('stand');
+      const p = C.lift({ class: 'person', id: 'P1', has3D: true, keypoints: k, bbox: [255, 50, 130, 340], posture: C.posture(k) }, cfg);
+      const chair = C.lift({ class: 'chair', id: 'O1', score: .90, bbox: [420, 220, 120, 140] }, cfg);
+      R.sampleVisualAppearance([p, chair], { data: rgba, width: W, height: H }, null, cfg);
+
+      assert(p.sampledPalette && p.sampledPalette.top[0] > .65 && p.sampledPalette.top[1] < .30, `Shirt should sample crimson, got ${p.sampledPalette?.top}`);
+      assert(p.sampledPalette.bottom[2] > .45 && p.sampledPalette.bottom[0] < .30, `Pants should sample navy blue, got ${p.sampledPalette?.bottom}`);
+      assert(chair.sampledColor && chair.sampledColor[1] > .50 && chair.sampledColor[0] < .30, `Chair should sample green, got ${chair.sampledColor}`);
+
+      const mesh = R.humanMesh(p, { ...cfg, sampledColors: true });
+      assert(mesh && mesh.colors && mesh.colors.length === mesh.positions.length, 'humanMesh must emit matching per-vertex RGB colors');
+      assert(mesh.colors.every(Number.isFinite), 'All sampled humanMesh vertex colors must be finite');
+    });
+
+    test('V16-03: Expanded extractSemanticObjects recovers smaller 0.7% swivel chair & wall painting snapped flush to wall', () => {
+      const W = 100, H = 100, map = new Uint16Array(W * H).fill(0);
+      // 0.8% swivel chair (8x10 = 80 / 10000 = 0.008) + 0.9% painting on wall (15x6 = 90 / 10000 = 0.009)
+      for (let y = 55; y < 65; y++) for (let x = 20; x < 28; x++) map[y * W + x] = 1;
+      for (let y = 18; y < 24; y++) for (let x = 42; x < 57; x++) map[y * W + x] = 2;
+      const sem = { width: W, height: H, map, labels: ['wall', 'swivel chair', 'painting'] };
+      const field = { width: 40, height: 30, depths: new Float32Array(40 * 30).fill(2.8) };
+      const extracted = R.extractSemanticObjects(sem, field, [], cfg);
+      assert(extracted.some(o => o.class === 'chair'), 'Swivel chair occupying 0.8% of image must be recovered');
+      assert(extracted.some(o => o.class === 'painting'), 'Wall painting occupying 0.9% of image must be recovered');
+
+      const room = { bounds: { leftX: -2.2, rightX: 2.2, floorY: 0, ceilY: 2.7, frontZ: -.15, backZ: -3.6 } };
+      const paintObj = C.lift(extracted.find(o => o.class === 'painting'), cfg, 0, field);
+      const placed = R.placeInRoom([paintObj], cfg, room);
+      const rp = placed[0];
+      assert(Math.abs(rp.z - (room.bounds.backZ + .05)) < 1e-4 && rp.wallSide === 'backWall', `Wall painting must snap flush to back wall, got z=${rp.z}, side=${rp.wallSide}`);
+    });
+
+    // --- V17 Logic & Physical Consistency Suite (Webcam Neck, CCTV Pitch Inpainting, Sofa Orientation, 3D Dedupe) ---
+    test('V17-01: Upright webcam user never triggers contradictory "đầu–cổ nghiêng" & humanMesh is never headless when nose is occluded', () => {
+      // Upper-body webcam pose: hips/legs out of frame, nose naturally 11cm in front of shoulder plane
+      const k = Array.from({ length: 17 }, () => ({ x: 0, y: 0, score: .05 }));
+      k[0] = { x: 320, y: 170, score: .96, local3D: { x: 0, y: -.72, z: -.11 } };
+      k[1] = { x: 334, y: 155, score: .95, local3D: { x: .03, y: -.75, z: -.09 } };
+      k[2] = { x: 306, y: 155, score: .95, local3D: { x: -.03, y: -.75, z: -.09 } };
+      k[3] = { x: 356, y: 162, score: .92, local3D: { x: .08, y: -.73, z: -.01 } };
+      k[4] = { x: 284, y: 162, score: .92, local3D: { x: -.08, y: -.73, z: -.01 } };
+      k[5] = { x: 405, y: 310, score: .95, local3D: { x: .20, y: -.48, z: 0 } };
+      k[6] = { x: 235, y: 310, score: .95, local3D: { x: -.20, y: -.48, z: 0 } };
+      const p = C.lift({ class: 'person', id: 'P1', has3D: true, keypoints: k, bbox: [180, 95, 280, 320], posture: C.posture(k) }, cfg);
+      p.posture = C.contextualPosture(p, { objects: [] });
+      assert.equal(p.viewpoint.headLabel, 'Đầu thẳng');
+      assert(p.posture.label.includes('vai–cổ thẳng'), `Upright webcam user must not say đầu–cổ nghiêng, got "${p.posture.label}"`);
+
+      // Headless guard: hide nose & eyes/ears completely while shoulders remain clear
+      const kNoFace = body3D('sit');
+      for (let i = 0; i <= 4; i++) kNoFace[i].score = .05;
+      const pNoFace = C.lift({ class: 'person', id: 'P2', has3D: true, keypoints: kNoFace, bbox: C.bboxFromPose(kNoFace), posture: C.posture(kNoFace) }, cfg);
+      const mesh = R.humanMesh(pNoFace, cfg);
+      assert(mesh && mesh.parts.includes(2), 'humanMesh must still synthesize head geometry (part 2) when shoulders are visible');
+      const maxY = Math.max(...Array.from({ length: mesh.vertices }, (_, i) => mesh.positions[i * 3 + 1]));
+      const shY = (pNoFace.points[5].world[1] + pNoFace.points[6].world[1]) / 2;
+      assert(maxY > shY + .18, `Synthesized head top (${maxY.toFixed(2)}) must rise above shoulders (${shY.toFixed(2)})`);
+    });
+
+    test('V17-02: Tilted 28° CCTV occlusion inpainting reconstructs vertices strictly on rectified wall/floor planes', () => {
+      const W = 32, H = 24, positions = new Float32Array(W * H * 3), colors = new Float32Array(W * H * 3).fill(.55), uvs = new Float32Array(W * H * 2), depths = new Float32Array(W * H);
+      const map = new Uint16Array(W * H), indices = [];
+      const pitch = 28 * Math.PI / 180, cp = Math.cos(pitch), sp = Math.sin(pitch);
+      const f = cfg.width / (2 * Math.tan(cfg.fov * Math.PI / 360));
+      const cctvCfg = { ...cfg, cameraHeight: 2.2 };
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+        const i = y * W + x, u = x / (W - 1), v = y / (H - 1);
+        const rx = (u * cctvCfg.width - cctvCfg.width / 2) / f, ry = -(v * cctvCfg.height - cctvCfg.height / 2) / f;
+        // True gravity-aligned world room: floor at y=0, back wall at z=-3.6; person stands in center occluding both!
+        const ryW = ry * Math.cos(-pitch) - (-1) * Math.sin(-pitch);
+        const rzW = ry * Math.sin(-pitch) + (-1) * Math.cos(-pitch);
+        const tFloor = ryW < -.05 ? -cctvCfg.cameraHeight / ryW : Infinity;
+        const tWall = rzW < -.05 ? -3.6 / rzW : Infinity;
+        const tHit = Math.min(tFloor, tWall);
+        const isFloor = tFloor < tWall;
+        const isPerson = x >= 12 && x <= 19 && y >= 7 && y <= 17;
+        const tUse = isPerson ? Math.max(1.2, tHit * .65) : tHit;
+        const wx = rx * tUse, wy = cctvCfg.cameraHeight + ryW * tUse, wz = rzW * tUse;
+        // Convert back into tilted CCTV camera frame before sceneGeometry rectifies it
+        const dy = wy - cctvCfg.cameraHeight;
+        const py = cctvCfg.cameraHeight + dy * cp - wz * sp;
+        const pz = dy * sp + wz * cp;
+        positions.set([wx, py, pz], i * 3); uvs.set([u, v], i * 2); depths[i] = Math.max(.3, -pz);
+        map[i] = isPerson ? 3 : isFloor ? 2 : 1;
+        if (x < W - 1 && y < H - 1) indices.push(i, i + W, i + 1, i + 1, i + W, i + W + 1);
+      }
+      const cloud = { count: W * H, width: W, height: H, positions, colors, uvs, depths, indices: Uint32Array.from(indices) };
+      R.sceneGeometry(cloud, { width: W, height: H, map, labels: ['unknown', 'wall', 'floor', 'person'] }, null, { ...cctvCfg, inferRoomPlanes: true, completeRoom: true });
+      assert(cloud.occludedMesh && cloud.occludedMesh.count > 20, 'Expected occluded mesh for CCTV person');
+      const B = cloud.roomShell.bounds;
+      // Every inpainted vertex must sit flush on either the rectified floor or rectified back wall (within 20cm), NEVER a warped curtain!
+      let onPlane = 0;
+      for (let i = 0; i < cloud.occludedMesh.count; i++) {
+        const y = cloud.occludedMesh.positions[i * 3 + 1], z = cloud.occludedMesh.positions[i * 3 + 2];
+        if (Math.abs(y - B.floorY) < .22 || Math.abs(z - B.backZ) < .28) onPlane++;
+      }
+      const ratio = onPlane / cloud.occludedMesh.count;
+      assert(ratio > .82, `Rectified CCTV inpainted vertices must lie on room planes, got ${(ratio * 100).toFixed(1)}%`);
+    });
+
+    test('V17-03: Left-wall sofa rotates +90°, seats person in local frame, and cushions/books rest on seat height (not backrest)', () => {
+      const room = { bounds: { leftX: -2.4, rightX: 2.4, floorY: 0, ceilY: 2.7, frontZ: -.15, backZ: -4.4 } };
+      const sofa = C.lift({ class: 'couch', id: 'S2', name: 'Sofa', score: .88, bbox: [20, 220, 210, 150] }, cfg);
+      sofa.x = -1.9; sofa.z = -2.5; sofa.w = 1.6; sofa.h = .86; sofa.d = .84;
+      const k = body3D('sit');
+      const p2 = C.lift({ class: 'person', id: 'P2', name: 'Người', has3D: true, keypoints: k, bbox: [60, 190, 110, 150], posture: C.posture(k) }, cfg);
+      p2.x = -1.5; p2.z = -2.5; p2.viewpoint = { facing: 'Nghiêng phải', bodyYaw: 78, headYaw: 70, headBasis: { forward: [1, 0, 0], right: [0, 0, -1], up: [0, 1, 0] } };
+      p2.posture = C.contextualPosture(p2, { objects: [sofa] });
+      const pillow = C.lift({ class: 'pillow', id: 'S3', name: 'Gối', score: .72, bbox: [40, 235, 65, 55] }, cfg);
+      pillow.x = -1.8; pillow.z = -2.3; pillow.y = 1.25; // initially floating high!
+
+      const placed = R.placeInRoom([p2, sofa, pillow], cfg, room);
+      const rSofa = placed.find(x => x.id === 'S2'), rp2 = placed.find(x => x.id === 'P2'), rPil = placed.find(x => x.id === 'S3');
+      assert(Math.abs(rSofa.yaw - Math.PI / 2) < 1e-4, `Left-wall sofa must rotate +90°, got yaw=${rSofa.yaw}`);
+      const seatTop = rSofa.y + rSofa.h * C.SEAT_FRAC.couch;
+      assert(Math.abs(rPil.y - seatTop) < .03, `Pillow on sofa must rest at cushion height (${seatTop.toFixed(2)}), NOT backrest top (${rSofa.h}), got ${rPil.y.toFixed(2)}`);
+      const hipX = (rp2.points[11].world[0] + rp2.points[12].world[0]) / 2;
+      assert(hipX >= rSofa.x - rSofa.d * .14, `Person seated on left-wall sofa must be in front of backrest, hipX=${hipX.toFixed(2)} vs sofaX=${rSofa.x.toFixed(2)}`);
+    });
+
+    test('V17-04: 3D deduplication collapses duplicate stacked laptops/chairs & Scene Graph limits 1 primary device per person', () => {
+      const room = { bounds: { leftX: -2.4, rightX: 2.4, floorY: 0, ceilY: 2.7, frontZ: -.15, backZ: -4.0 } };
+      const desk = C.lift({ class: 'desk', id: 'O2', name: 'Bàn', score: .90, bbox: [210, 240, 220, 120] }, cfg);
+      desk.x = 0; desk.z = -2.2; desk.w = 1.4; desk.d = .75;
+      // 3 overlapping duplicate laptops from multi-crop scan
+      const lap1 = C.lift({ class: 'laptop', id: 'O11', name: 'Laptop', score: .91, bbox: [260, 225, 70, 44] }, cfg); lap1.x = -.05; lap1.z = -2.2;
+      const lap2 = C.lift({ class: 'laptop', id: 'O12', name: 'Laptop', score: .78, bbox: [272, 228, 68, 44] }, cfg); lap2.x = .08; lap2.z = -2.18;
+      // A second distinct laptop 75cm away on the same long table
+      const lap3 = C.lift({ class: 'laptop', id: 'O18', name: 'Laptop', score: .85, bbox: [370, 225, 70, 44] }, cfg); lap3.x = .68; lap3.z = -2.2;
+      const k = body3D('sit');
+      const p1 = C.lift({ class: 'person', id: 'P1', name: 'Người', has3D: true, keypoints: k, bbox: [240, 140, 120, 200], posture: C.posture(k) }, cfg);
+      p1.x = 0; p1.z = -2.75; p1.yaw = 0; p1.points.forEach(pt => { pt.world[0] = 0; pt.world[2] = -2.75; });
+      p1.points[9].world = [.05, .82, -2.25]; p1.points[10].world = [-.05, .82, -2.25];
+      p1.viewpoint = { facing: 'Chính diện', bodyYaw: 0, headYaw: 0, headPitch: 24, headBasis: { forward: [0, -.4, .91], right: [1, 0, 0], up: [0, .91, .4] } };
+      // Person P2 standing across room — P1 pitched down typing at laptop must NOT emit false gaze link to P2!
+      const k2 = body3D('stand');
+      const p2 = C.lift({ class: 'person', id: 'P2', name: 'Người', has3D: true, keypoints: k2, bbox: [280, 80, 90, 250], posture: C.posture(k2) }, cfg);
+      p2.x = 0; p2.z = -1.1; p2.points.forEach(pt => { pt.world[0] = 0; pt.world[2] = -1.1; });
+
+      const placed = R.placeInRoom([p1, p2, desk, lap1, lap2, lap3], cfg, room);
+      const laptops = placed.filter(x => x.class === 'laptop');
+      assert.equal(laptops.length, 2, `Duplicate stacked laptops O11/O12 must collapse to 1, keeping distant O18 (total 2), got ${laptops.length}`);
+
+      const graph = C.buildSceneGraph(placed, room);
+      const p1PrimUse = graph.edges.filter(e => e.from === 'P1' && e.relation === 'using' && placed.find(x => x.id === e.to)?.class === 'laptop');
+      assert.equal(p1PrimUse.length, 1, `One person must link to at most 1 primary laptop, got ${p1PrimUse.length}`);
+      assert(!graph.edges.some(e => e.from === 'P1' && e.relation === 'looking_at'), 'Person pitched down >18° working at laptop must not shoot false cross-room gaze ray');
+    });
+
+    // --- V18 Real-Time 3D Digital Twin, 1-Euro Filter, Watchdog & Ditto Telemetry Suite ---
+    test('V18-01: OneEuroFilter1D & OneEuroFilter3D suppress stationary jitter (>75%) while tracking fast hand impulses', () => {
+      const f = new C.OneEuroFilter1D(1.2, 3.4, 1.0);
+      const jitterPattern = [0, 3.2, -2.9, 3.5, -3.1, 2.8, -3.4, 3.0, -2.7, 3.1, -3.0, 2.9];
+      let rawSq = 0, filtSq = 0;
+      jitterPattern.forEach((noise, idx) => {
+        const out = f.filter(300 + noise, idx * 33, 220);
+        if (idx >= 2) { rawSq += noise * noise; filtSq += (out - 300) ** 2; }
+      });
+      const rawRms = Math.sqrt(rawSq / 10), filtRms = Math.sqrt(filtSq / 10);
+      assert(filtRms < rawRms * .42, `1-Euro filter must strongly damp stationary tremor: filtRms=${filtRms.toFixed(2)} vs rawRms=${rawRms.toFixed(2)}`);
+
+      // Fast hand-wave step from 300 -> 460 px in two 33ms frames must catch up >78% immediately!
+      f.filter(390, 13 * 33, 220);
+      const fastOut = f.filter(460, 14 * 33, 220);
+      assert(fastOut > 425, `1-Euro filter must open bandwidth on fast motion, got ${fastOut.toFixed(1)}`);
+
+      const f3 = new C.OneEuroFilter3D(1.3, 2.8, 1.0);
+      f3.filter({ x: 0, y: 1, z: -2 }, 0, 1);
+      const p3 = f3.filter({ x: .01, y: 1.01, z: -2.01 }, 33, 1);
+      assert(Number.isFinite(p3.x) && Math.abs(p3.z + 2) < .01);
+    });
+
+    test('V18-02: KalmanWatchdog dead-reckons occluded person (<620ms) without losing ID or flickering missed', () => {
+      const tracker = new C.Tracker('P', 1500);
+      const makeAt = x => {
+        const k = body3D('stand').map(pt => ({ ...pt, x: pt.x + x }));
+        return { class: 'person', score: .94, keypoints: k, bbox: [250 + x, 60, 110, 280] };
+      };
+      tracker.update([makeAt(0)], 0, { smooth: .6, watchdogMs: 620 });
+      tracker.update([makeAt(24)], 100, { smooth: .6, watchdogMs: 620 });
+      // Frame dropped / occluded at t=220ms
+      const occ = tracker.update([], 220, { smooth: .6, watchdogMs: 620 });
+      assert.equal(occ.length, 1);
+      assert.equal(occ[0].id, 'P1');
+      assert.equal(occ[0].predicting, true, 'Track must enter predicting watchdog state during short occlusion');
+      assert.equal(occ[0].missed, false, 'Watchdog must shield track from missed flicker under 620ms');
+      assert(occ[0].bbox[0] > 274, `Dead-reckoned bbox must advance forward along velocity, got ${occ[0].bbox[0].toFixed(1)}`);
+      // Re-detected at t=340ms: must keep ID P1 and clear predicting!
+      const back = tracker.update([makeAt(52)], 340, { smooth: .6, watchdogMs: 620 });
+      assert.equal(back.length, 1);
+      assert.equal(back[0].id, 'P1');
+      assert.equal(back[0].predicting, false);
+    });
+
+    test('V18-03: ContactAnchor suppresses monocular Z-depth breathing on seated & quiet standing twins', () => {
+      const anchor = new TWIN.ContactAnchor();
+      const chair = { id: 'O1', class: 'chair', x: 0, y: 0, z: -2.4, w: .55, h: .88, d: .55 };
+      const zNoisy = [-2.40, -2.52, -2.29, -2.48, -2.33, -2.46];
+      const outZs = [];
+      zNoisy.forEach((zVal, idx) => {
+        const p = { id: 'P1', class: 'person', x: .02, y: 0, z: zVal, w: .45, h: 1.3, d: .4, seatedOn: 'O1', posture: { support: 'sitting' }, points: [{ world: [.02, 1.2, zVal] }] };
+        anchor.stabilize([p, chair], idx * 40, true);
+        outZs.push(p.z);
+      });
+      const zSpan = Math.max(...outZs.slice(1)) - Math.min(...outZs.slice(1));
+      assert(zSpan < .08, `Seated ContactAnchor must damp 23cm depth breathing down below 8cm, got ${(zSpan * 100).toFixed(1)}cm`);
+    });
+
+    test('V18-04: CameraDriftDetector ignores person motion inside fixed room & triggers on real camera pan', () => {
+      const det = new TWIN.CameraDriftDetector(24, 18);
+      const W = 96, H = 72;
+      const makeFrame = (personX, wallShift = 0) => {
+        const rgba = new Uint8ClampedArray(W * H * 4);
+        for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+          const i = (y * W + x) * 4;
+          // Distinct room architecture: dark left wall / bright right window wall divided at x = 44 + wallShift
+          const sx = (x + wallShift + W) % W;
+          const brightHalf = sx < 44;
+          rgba[i] = brightHalf ? 220 : 45;
+          rgba[i + 1] = brightHalf ? 215 : 55;
+          rgba[i + 2] = brightHalf ? 200 : 75;
+          rgba[i + 3] = 255;
+          // Bright moving person foreground
+          if (x >= personX && x <= personX + 20 && y >= 18 && y <= 66) {
+            rgba[i] = 250; rgba[i + 1] = 40; rgba[i + 2] = 40;
+          }
+        }
+        return rgba;
+      };
+      det.lockReference(makeFrame(10, 0), W, H, [[10, 18, 20, 48]]);
+      // Person walks across room from x=10 to x=55 while camera stays still!
+      const move1 = det.evaluate(makeFrame(55, 0), W, H, [[55, 18, 20, 48]]);
+      assert(move1.drift < .06 && !move1.recalibrate, `Moving person masked out must not trigger room drift, got drift=${move1.drift.toFixed(3)}`);
+      // Now camera pans significantly (spatial wall/window architecture shifts across the frame)!
+      const panFrame = makeFrame(55, 42);
+      det.evaluate(panFrame, W, H, [[55, 18, 20, 48]]);
+      const pan2 = det.evaluate(panFrame, W, H, [[55, 18, 20, 48]]);
+      assert(pan2.drift > .135 && pan2.recalibrate === true, `Sustained camera pan must trigger background room recalibration, got drift=${pan2.drift.toFixed(3)}`);
+    });
+
+    test('V18-05: Scene Graph distinguishes handheld raised item (held_by / đang cầm) from tabletop item (using)', () => {
+      const k = body3D('sit');
+      const p1 = C.lift({ class: 'person', id: 'P1', name: 'Người', has3D: true, keypoints: k, bbox: [240, 120, 140, 240], posture: C.posture(k) }, cfg);
+      p1.x = 0; p1.y = 0; p1.z = -1.8;
+      p1.points[9] = { score: .92, world: [.18, 1.15, -1.68] }; // Raised left wrist holding cup!
+      const cup = { id: 'O5', class: 'cup', name: 'Cốc', x: .19, y: 1.12, z: -1.66, w: .09, h: .12, d: .09, supportedBy: null };
+      const graph = C.buildSceneGraph([p1, cup], null);
+      const edge = graph.edges.find(e => e.from === 'P1' && e.to === 'O5');
+      assert(edge && edge.relation === 'held_by' && edge.label === 'đang cầm', `Raised cup at wrist must produce held_by (đang cầm), got ${JSON.stringify(edge)}`);
+    });
+
+    test('V18-06: TwinStateStore records semantic events, 20s replay history, metrological CI & valid Eclipse Ditto JSON', () => {
+      const store = new TWIN.TwinStateStore({ thingId: 'org.spatiallab:test-room' });
+      store.lockRoom({ bounds: { leftX: -2.2, rightX: 2.2, floorY: 0, ceilY: 2.7, frontZ: -.2, backZ: -3.8, width: 4.4, depth: 3.6, height: 2.7 }, confirmed: { floor: true, backWall: true } }, { inpaintedCells: 140 });
+      const chair = { id: 'O1', class: 'chair', name: 'Ghế', x: 0, y: 0, z: -2.3, w: .5, h: .88, d: .5 };
+      const lap = { id: 'O3', class: 'laptop', name: 'Laptop', x: 0, y: .75, z: -1.9, w: .35, h: .24, d: .25 };
+      for (let i = 0; i < 5; i++) {
+        const isSit = i >= 2;
+        const p = {
+          id: 'P1', class: 'person', name: 'Người', x: 0, y: 0, z: -2.3, w: .45, h: isSit ? 1.25 : 1.7, d: .35,
+          seatedOn: isSit ? 'O1' : null,
+          sampledPalette: { top: [.2, .5, .8], bottom: [.2, .2, .25], skin: [.85, .7, .6], hair: [.15, .12, .1], topHex: '#3380cc', bottomHex: '#333340', hairHex: '#261f1a' },
+          posture: { label: isSit ? 'Ngồi thẳng lưng' : 'Đứng', support: isSit ? 'sitting' : 'standing' },
+          viewpoint: { facing: 'Chính diện', bodyYaw: 0, headYaw: 0, headPitch: 8, motionState: 'Tĩnh / ổn định', gestures: i === 4 ? ['Đang vẫy tay'] : [] },
+          points: Array.from({ length: 17 }, () => ({ score: .9, world: [0, 1.2, -2.3] }))
+        };
+        const edges = isSit ? [{ from: 'P1', to: 'O1', relation: 'seated_on', label: 'ngồi trên', kind: 'seat', confidence: .95 }, { from: 'P1', to: 'O3', relation: 'using', label: 'đang dùng', kind: 'use', confidence: .9 }] : [];
+        store.profiler.pushLatency({ poseMs: 32 + (i % 2) * 4, objMs: 95, e2eMs: 38 + (i % 2) * 4 });
+        store.updateFrame([p, chair, lap], { nodes: [], edges }, i * 200, { live: true, poseMs: 32 + (i % 2) * 4, poseRate: 26.5 });
+      }
+      assert(store.history.length >= 4, `Expected >=4 replay snapshots, got ${store.history.length}`);
+      assert(store.events.some(e => e.kind === 'posture' && e.message.includes('Ngồi')), 'Expected posture transition event');
+      assert(store.events.some(e => e.kind === 'interact' && e.message.includes('Laptop O3')), 'Expected laptop interaction event');
+      assert(store.events.some(e => e.kind === 'gesture' && e.message.includes('vẫy tay')), 'Expected wave gesture event');
+
+      const ditto = store.toDittoJSON({ poseBackend: 'webgl' });
+      assert.equal(ditto.thingId, 'org.spatiallab:test-room');
+      assert.equal(ditto.attributes.roomLocked, true);
+      assert.equal(ditto.features.occupancy.properties.peopleCount, 1);
+      assert(ditto.features.metrology.properties.e2e.p50 > 0);
+      assert(ditto.children['person:P1'].features.posture.properties.support === 'sitting');
+    });
+
+    // --- V19 Ultra-Low-Jitter Depth Filter, Clean Events & Scientific Benchmark Export ---
+    test('V19-01: Live monocular depth OneEuroFilter damps Z breathing (>60%) while preserving exact pixel reprojection', () => {
+      const tracker = new C.Tracker('P', 1500);
+      const rawDepths = [], filtDepths = [];
+      const jitterPx = [0, 4.5, -4.2, 4.8, -4.4, 4.0, -4.6, 4.1, -3.9, 4.3];
+      jitterPx.forEach((j, idx) => {
+        const k = body3D('stand').map((pt, ki) => ({ ...pt, y: ki === 11 || ki === 12 ? pt.y + j : pt.y }));
+        const item = { class: 'person', score: .95, has3D: true, keypoints: k, bbox: C.bboxFromPose(k) };
+        rawDepths.push(C.estimateDepth(item, cfg).depth);
+        tracker.update([item], idx * 40, { smooth: .60 });
+        const lifted = C.lift(tracker.tracks[0], cfg, 0, null);
+        filtDepths.push(lifted.depth);
+        // Reprojection must remain exact (<1e-6)
+        const f = cfg.width / (2 * Math.tan(cfg.fov * Math.PI / 360));
+        const p0 = lifted.points[0];
+        assert(Math.abs(cfg.width / 2 + p0.world[0] * f / -p0.world[2] - p0.x) < 1e-6);
+      });
+      const span = arr => Math.max(...arr.slice(2)) - Math.min(...arr.slice(2));
+      assert(span(filtDepths) < span(rawDepths) * .45, `Expected depth OneEuroFilter to cut depth span >55%: filt=${(span(filtDepths)*100).toFixed(1)}cm vs raw=${(span(rawDepths)*100).toFixed(1)}cm`);
+    });
+
+    test('V19-02: ContactAnchor stationary micro-deadband achieves < 3.0 mm RMS 3D jitter', () => {
+      const store = new TWIN.TwinStateStore();
+      const chair = { id: 'O1', class: 'chair', x: 0, y: 0, z: -2.2, w: .52, h: .88, d: .52 };
+      const noiseM = [0, .014, -.012, .016, -.015, .011, -.013, .014, -.011, .012];
+      noiseM.forEach((dz, idx) => {
+        const pts = Array.from({ length: 17 }, (_, i) => ({ score: .95, world: [i === 5 ? -.18 : i === 6 ? .18 : 0, 1.15 + dz * .3, -2.2 + dz] }));
+        const p = {
+          id: 'P1', class: 'person', name: 'Người', x: dz * .4, y: 0, z: -2.2 + dz, w: .44, h: 1.3, d: .36,
+          seatedOn: 'O1', posture: { label: 'Ngồi thẳng lưng', support: 'sitting' },
+          viewpoint: { facing: 'Chính diện', bodyYaw: 0, headYaw: 0, headPitch: 0, motionState: 'Tĩnh / ổn định', gestures: [] },
+          points: pts
+        };
+        store.contact.stabilize([p, chair], idx * 45, true);
+        store.profiler.recordFramePeople([p]);
+        store.updateFrame([p, chair], { nodes: [], edges: [] }, idx * 45, { live: true, poseMs: 42, poseRate: 22 });
+      });
+      const rms = store.profiler.summary().staticJitterMm;
+      assert(rms > 0 && rms < 3.0, `Expected genuine stationary 3D RMS jitter in (0, 3.0) mm, got ${rms} mm`);
+    });
+
+    test('V19-03: TwinStateStore suppresses noisy proxy box (O*) events while logging real P* human events', () => {
+      const store = new TWIN.TwinStateStore();
+      const proxyP = { id: 'O1', class: 'person', proxy: true, x: 0, y: 0, z: -2.5, w: .5, h: 1.6, d: .35, posture: { label: 'Đứng (ước lượng theo hộp)', support: 'standing' } };
+      const realP = { id: 'P1', class: 'person', proxy: false, x: 0, y: 0, z: -2.5, w: .46, h: 1.7, d: .35, posture: { label: 'Đứng', support: 'standing' }, viewpoint: { facing: 'Chính diện', motionState: 'Tĩnh / ổn định', gestures: [] } };
+      store.updateFrame([proxyP], { nodes: [], edges: [] }, 100, { live: true, poseMs: 50, e2eMs: 55, poseRate: 18 });
+      assert.equal(store.events.filter(e => e.kind === 'person').length, 0, 'Temporary proxy box O1 must not emit noisy person events');
+      store.updateFrame([realP], { nodes: [], edges: [] }, 250, { live: true, poseMs: 50, e2eMs: 55, poseRate: 18 });
+      assert(store.events.some(e => e.kind === 'person' && e.message.includes('P1 xuất hiện')), 'Real person P1 must emit clean entry event');
+    });
+
+    test('V19-04: Scientific Benchmark Report exports Measurement-standard Markdown table & CSV telemetry', () => {
+      const store = new TWIN.TwinStateStore({ thingId: 'org.spatiallab:bench-room' });
+      store.lockRoom({ bounds: { width: 4.5, depth: 3.8, height: 2.7 } }, { inpaintedCells: 96 });
+      for (let i = 0; i < 6; i++) {
+        store.profiler.pushLatency({ poseMs: 52 + i * 2, objMs: 74, e2eMs: 58 + i * 2 });
+        store.updateFrame([], { nodes: [], edges: [] }, i * 150, { live: true, poseMs: 52 + i * 2, poseRate: 17.5 });
+      }
+      const md = store.toBenchmarkMarkdown({ sourceMode: 'webcam', poseBackend: 'wasm', rendererType: 'WebGL' });
+      assert(md.includes('95% CI (k=2)') && md.includes('P50 (ms)') && md.includes('RMS dịch chuyển'), 'Markdown benchmark must contain Measurement standard headings');
+      const csv = store.toBenchmarkCSV();
+      assert(csv.startsWith('timestamp_ms,people_count,pose_ms,pose_hz') && csv.split('\n').length >= 6, 'CSV telemetry must include header and recorded rows');
+    });
+
+    // --- V20 Real-Time Laptop Camera Speed, Luma Guard, Close-Up Logic & Halo Filtering Suite ---
+    test('V20-01: CVCore.analyzeFrameLuma distinguishes black shutter, low-light dim room & normal bright frame', () => {
+      const W = 48, H = 36;
+      const makeSolid = (r, g, b) => {
+        const arr = new Uint8ClampedArray(W * H * 4);
+        for (let i = 0; i < arr.length; i += 4) { arr[i] = r; arr[i + 1] = g; arr[i + 2] = b; arr[i + 3] = 255; }
+        return arr;
+      };
+      const blackRes = C.analyzeFrameLuma(makeSolid(3, 3, 4), W, H, 4);
+      assert(blackRes.isBlack === true && blackRes.isLowLight === false, `Expected isBlack on dark shutter frame, got ${JSON.stringify(blackRes)}`);
+
+      const dimBuf = makeSolid(28, 26, 30);
+      for (let y = 8; y < 28; y++) for (let x = 14; x < 34; x++) {
+        const i = (y * W + x) * 4;
+        dimBuf[i] = 44; dimBuf[i + 1] = 42; dimBuf[i + 2] = 46;
+      }
+      const dimRes = C.analyzeFrameLuma(dimBuf, W, H, 4);
+      assert(dimRes.isBlack === false && dimRes.isLowLight === true, `Expected isLowLight on dim room frame, got ${JSON.stringify(dimRes)}`);
+
+      const brightRes = C.analyzeFrameLuma(makeSolid(160, 155, 150), W, H, 4);
+      assert(brightRes.isBlack === false && brightRes.isLowLight === false, `Expected normal bright frame, got ${JSON.stringify(brightRes)}`);
+    });
+
+    test('V20-02: CVCore.enhanceLowLightRGBA boosts dark pixels smoothly without altering bright frames', () => {
+      const darkPx = new Uint8ClampedArray([26, 28, 34, 255, 38, 36, 40, 255]);
+      C.enhanceLowLightRGBA(darkPx, 0.12);
+      assert(darkPx[0] > 55 && darkPx[1] > 58 && darkPx[3] === 255, `Expected gamma lift on dim pixels, got [${darkPx[0]},${darkPx[1]},${darkPx[2]}]`);
+      assert(darkPx[0] < 240 && darkPx[4] < 240, 'Gamma boost must avoid clipping highlights');
+
+      const brightPx = new Uint8ClampedArray([180, 175, 170, 255]);
+      const copy = new Uint8ClampedArray(brightPx);
+      C.enhanceLowLightRGBA(brightPx, 0.55);
+      assert.equal(brightPx[0], copy[0], 'Bright frame above threshold must remain untouched');
+    });
+
+    test('V20-03: Upper-body webcam never says "chân chạm sàn" & cropped raised-knee pose detects sitting co gối', () => {
+      const room = { bounds: { leftX: -2.2, rightX: 2.2, floorY: 0, ceilY: 2.7, frontZ: -.15, backZ: -3.5 } };
+      // Upper-body only close-up (head + shoulders)
+      const kUp = Array.from({ length: 17 }, () => ({ x: 0, y: 0, score: .05 }));
+      kUp[0] = { x: 320, y: 170, score: .95, local3D: { x: 0, y: -.72, z: -.11 } };
+      kUp[1] = { x: 334, y: 155, score: .95, local3D: { x: .03, y: -.75, z: -.09 } };
+      kUp[2] = { x: 306, y: 155, score: .95, local3D: { x: -.03, y: -.75, z: -.09 } };
+      kUp[3] = { x: 356, y: 162, score: .92, local3D: { x: .08, y: -.73, z: -.01 } };
+      kUp[4] = { x: 284, y: 162, score: .92, local3D: { x: -.08, y: -.73, z: -.01 } };
+      kUp[5] = { x: 405, y: 310, score: .95, local3D: { x: .20, y: -.48, z: 0 } };
+      kUp[6] = { x: 235, y: 310, score: .95, local3D: { x: -.20, y: -.48, z: 0 } };
+      const pUp = C.lift({ class: 'person', id: 'P1', has3D: true, keypoints: kUp, bbox: [180, 95, 280, 320], posture: C.posture(kUp) }, cfg);
+      pUp.posture = C.contextualPosture(pUp, { objects: [] });
+      const placedUp = R.placeInRoom([pUp], cfg, room);
+      assert.equal(placedUp[0].placement, 'bán thân trước camera', `Upper-body close-up placement must be "bán thân trước camera", got "${placedUp[0].placement}"`);
+
+      // Upper-body + raised knee visible in lower webcam corner (cross-check real user photo pose)
+      const kKnee = kUp.map(pt => ({ ...pt }));
+      kKnee[13] = { x: 385, y: 405, inFrame: true, score: .90, local3D: { x: .14, y: -.28, z: -.36 } };
+      const postKnee = C.posture(kKnee);
+      assert.equal(postKnee.support, 'sitting', `Raised knee in close-up webcam must classify as sitting, got ${postKnee.support}`);
+      assert(postKnee.label.includes('co gối'), `Expected "co gối" in posture label, got "${postKnee.label}"`);
+    });
+
+    test('V20-04: sceneGeometry foreground depth-halo dilation strips stretched curtain triangles', () => {
+      const W = 28, H = 20, positions = new Float32Array(W * H * 3), colors = new Float32Array(W * H * 3).fill(.5), uvs = new Float32Array(W * H * 2), depths = new Float32Array(W * H);
+      const map = new Uint16Array(W * H), indices = [];
+      const f = cfg.width / (2 * Math.tan(cfg.fov * Math.PI / 360));
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+        const i = y * W + x, u = x / (W - 1), v = y / (H - 1);
+        const rx = (u * cfg.width - cfg.width / 2) / f, ry = -(v * cfg.height - cfg.height / 2) / f;
+        const inCore = x >= 11 && x <= 16 && y >= 6 && y <= 14;
+        const inHalo = !inCore && x >= 10 && x <= 17 && y >= 5 && y <= 15;
+        // Foreground core at 1.4m, halo pixel blended at 2.1m ("curtain slope"), back wall at 3.8m
+        const z = inCore ? 1.4 : inHalo ? 2.1 : 3.8;
+        positions.set([rx * z, cfg.cameraHeight + ry * z, -z], i * 3);
+        uvs.set([u, v], i * 2); depths[i] = z;
+        map[i] = inCore ? 2 : 1; // Halo pixel mislabeled as wall=1!
+        if (x < W - 1 && y < H - 1) indices.push(i, i + W, i + 1, i + 1, i + W, i + W + 1);
+      }
+      const cloud = { count: W * H, width: W, height: H, positions, colors, uvs, depths, indices: Uint32Array.from(indices) };
+      R.sceneGeometry(cloud, { width: W, height: H, map, labels: ['unknown', 'wall', 'person'] }, null, { ...cfg, inferRoomPlanes: true, completeRoom: true });
+      // Halo pixels on steep slope between person core and wall must be marked hidden!
+      const haloIdx = 10 * W + 10;
+      assert.equal(cloud.hidden[haloIdx], 1, 'Steep depth-halo cell next to person must be suppressed by halo dilation');
+      assert(cloud.occludedMesh && cloud.occludedMesh.count > 10, 'Occluded background mesh must still reconstruct cleanly behind dilated mask');
+    });
+
+    test('V20-05: V20 end-to-end pipeline exports valid Ditto JSON with clean upper-body placement', () => {
+      const store = new TWIN.TwinStateStore({ thingId: 'org.spatiallab:v20-room' });
+      const room = { bounds: { leftX: -2.0, rightX: 2.0, floorY: 0, ceilY: 2.6, frontZ: -.15, backZ: -3.2, width: 4.0, depth: 3.05, height: 2.6 }, confirmed: { floor: false, backWall: true } };
+      store.lockRoom(room, { inpaintedCells: 120 });
+      const k = Array.from({ length: 17 }, () => ({ x: 0, y: 0, score: .05 }));
+      k[0] = { x: 320, y: 170, score: .96, local3D: { x: 0, y: -.72, z: -.10 } };
+      k[5] = { x: 400, y: 300, score: .95, local3D: { x: .20, y: -.48, z: 0 } };
+      k[6] = { x: 240, y: 300, score: .95, local3D: { x: -.20, y: -.48, z: 0 } };
+      const p = C.lift({ class: 'person', id: 'P1', name: 'Người', has3D: true, keypoints: k, bbox: [190, 100, 260, 310], posture: C.posture(k) }, cfg);
+      p.posture = C.contextualPosture(p, { objects: [] });
+      const placed = R.placeInRoom([p], cfg, room);
+      const graph = C.buildSceneGraph(placed, room);
+      store.profiler.pushLatency({ poseMs: 48, objMs: 72, e2eMs: 54 });
+      store.updateFrame(placed, graph, 100, { live: true, poseMs: 48, poseRate: 19.2 });
+      const ditto = store.toDittoJSON({ poseBackend: 'wasm', sourceMode: 'webcam' });
+      assert.equal(ditto.attributes.roomLocked, true);
+      assert(ditto.children['person:P1'].attributes.placement === 'bán thân trước camera', 'Ditto child placement must preserve bán thân trước camera');
+    });
+
+    // --- V21 Gravity-Rectified CCTV People, Anatomical V21 Mesh & Class-Agnostic 3D Object Discovery ---
+    test('V21-01: Tilted 30° CCTV camera pitch rectifies standing person upright in placeInRoom (<12° torso lean)', () => {
+      const pitch = 30 * Math.PI / 180, cp = Math.cos(pitch), sp = Math.sin(pitch);
+      const cctvCfg = { ...cfg, cameraHeight: 2.2 };
+      const room = { bounds: { leftX: -2.4, rightX: 2.4, floorY: 0, ceilY: 2.9, frontZ: -.15, backZ: -4.5 }, confirmed: { floor: true }, camPitch: pitch };
+      const k = body3D('stand');
+      const p = C.lift({ class: 'person', id: 'P1', has3D: true, keypoints: k, bbox: C.bboxFromPose(k), posture: C.posture(k) }, cctvCfg);
+      // Simulate raw tilted camera-frame 3D joints (pitched +30° forward around camera origin O=[0, 2.2, 0])
+      const tiltForward = pt => {
+        const dy = pt[1] - 2.2, z = pt[2];
+        return [pt[0], 2.2 + dy * cp - z * sp, dy * sp + z * cp];
+      };
+      p.points.forEach(q => { if (q.world) q.world = tiltForward(q.world); });
+      const placed = R.placeInRoom([p], cctvCfg, room);
+      const rp = placed.find(x => x.id === 'P1');
+      const shMid = [0, 1, 2].map(i => (rp.points[5].world[i] + rp.points[6].world[i]) / 2);
+      const hipMid = [0, 1, 2].map(i => (rp.points[11].world[i] + rp.points[12].world[i]) / 2);
+      const dz = shMid[2] - hipMid[2], dy = shMid[1] - hipMid[1];
+      const leanDeg = Math.atan2(Math.hypot(shMid[0] - hipMid[0], dz), Math.max(.05, dy)) * 180 / Math.PI;
+      assert(leanDeg < 12, `Expected rectified standing torso lean < 12° under 30° CCTV pitch, got ${leanDeg.toFixed(1)}°`);
+    });
+
+    test('V21-02: Anatomical V21 humanMesh stays <1500 verts, regularizes stretched limbs, caps head size & includes vertex colors', () => {
+      const k = body3D('stand');
+      // Corrupt elbow/wrist with extreme monocular depth stretch!
+      const p = C.lift({ class: 'person', id: 'P1', has3D: true, keypoints: k, bbox: C.bboxFromPose(k), posture: C.posture(k) }, cfg);
+      p.points[7].world = [p.points[5].world[0] + .02, p.points[5].world[1] - .05, p.points[5].world[2] + .85];
+      p.points[9].world = [p.points[7].world[0], p.points[7].world[1] - .10, p.points[7].world[2] + .80];
+      p.sampledPalette = { top: [.25, .45, .75], bottom: [.18, .22, .30], skin: [.84, .68, .56], hair: [.14, .11, .10], shoes: [.18, .18, .20] };
+
+      const mesh = R.humanMesh(p, { ...cfg, sampledColors: true });
+      assert(mesh && mesh.vertices > 200 && mesh.vertices < 1500, `V21 humanMesh vertices must be in (200, 1500), got ${mesh?.vertices}`);
+      assert(mesh.parts.includes(2), 'humanMesh must include head part=2');
+      assert(mesh.colors && mesh.colors.length === mesh.positions.length && mesh.colors.every(Number.isFinite), 'V21 humanMesh must emit finite vertex RGB for every vertex');
+
+      // Check outstretched wrist vertex depth did NOT extend beyond ~0.85m forward of shoulder!
+      const shZ = p.points[5].world[2];
+      let maxForeZ = -Infinity;
+      for (let i = 0; i < mesh.vertices; i++) maxForeZ = Math.max(maxForeZ, mesh.positions[i * 3 + 2]);
+      assert(maxForeZ - shZ < .88, `Kinematic regularizer must clamp stretched arm z protrusion (<0.88m), got ${(maxForeZ - shZ).toFixed(2)}m`);
+    });
+
+    test('V21-03: extractUnknownDepthObjects turns unlabelled protruding clusters into RGB 3D objects while ignoring bare walls/floor', () => {
+      const W = 40, H = 30;
+      const room = { bounds: { leftX: -2.4, rightX: 2.4, floorY: 0, ceilY: 2.8, frontZ: -.15, backZ: -4.2 } };
+      const positions = new Float32Array(W * H * 3), colors = new Float32Array(W * H * 3), uvs = new Float32Array(W * H * 2);
+      const map = new Uint16Array(W * H);
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+        const i = y * W + x, u = x / (W - 1), v = y / (H - 1);
+        uvs[i * 2] = u; uvs[i * 2 + 1] = v;
+        if (x >= 16 && x <= 23 && y >= 10 && y <= 25) {
+          // Protruding unlabelled tall cabinet/rack block at Z = -2.3m, height 0..1.35m, teal-wood RGB
+          const wx = (u - .5) * 3.0;
+          const wy = (26 - y) / 16 * 1.35;
+          positions.set([wx, wy, -2.3], i * 3);
+          colors.set([.65, .42, .25], i * 3);
+          map[i] = 2; // unmapped ADE20K class "thingy"
+        } else if (y > 23) {
+          positions.set([(u - .5) * 4.2, 0, -4.1 + (29 - y) * .15], i * 3);
+          colors.set([.5, .5, .5], i * 3);
+          map[i] = 1; // floor/wall
+        } else {
+          positions.set([(u - .5) * 4.2, (1 - v) * 2.5, -4.18], i * 3);
+          colors.set([.7, .7, .7], i * 3);
+          map[i] = 1; // back wall flush
+        }
+      }
+      const cloud = { width: W, height: H, count: W * H, positions, colors, uvs };
+      const sem = { width: W, height: H, map, labels: ['unknown', 'wall', 'thingy'] };
+      const unknown = R.extractUnknownDepthObjects(cloud, sem, [], room, cfg);
+      assert.equal(unknown.length, 1, `Expected 1 unlabelled 3D depth object, got ${unknown.length}`);
+      assert.equal(unknown[0].unknownObject, true);
+      assert(unknown[0].y === 0 && unknown[0].h > .9 && Math.abs(unknown[0].z + 2.3) < .2, `Unexpected unknown_obj bounds: ${JSON.stringify(unknown[0])}`);
+      assert(unknown[0].sampledColor[0] > .45, 'Unknown 3D object must carry sampled cluster RGB color');
+    });
+
+    test('V21-04: Expanded extractSemanticObjects recovers newly mapped office fixtures (monitor, box, partition, ashcan)', () => {
+      const W = 100, H = 100, map = new Uint16Array(W * H).fill(0);
+      for (let y = 30; y < 44; y++) for (let x = 15; x < 30; x++) map[y * W + x] = 1; // monitor (~2.1%)
+      for (let y = 60; y < 72; y++) for (let x = 40; x < 50; x++) map[y * W + x] = 2; // box (~1.2%)
+      for (let y = 20; y < 60; y++) for (let x = 70; x < 76; x++) map[y * W + x] = 3; // partition (~2.4%)
+      for (let y = 74; y < 82; y++) for (let x = 82; x < 88; x++) map[y * W + x] = 4; // ashcan (~0.48%)
+      const sem = { width: W, height: H, map, labels: ['wall', 'monitor', 'box', 'partition', 'ashcan'] };
+      const field = { width: 40, height: 30, depths: new Float32Array(40 * 30).fill(2.6) };
+      const extracted = R.extractSemanticObjects(sem, field, [], cfg);
+      const classes = new Set(extracted.map(o => o.class));
+      assert(classes.has('tv'), 'Expected monitor -> tv');
+      assert(classes.has('partition'), 'Expected partition');
+      assert(extracted.filter(o => o.class === 'box').length >= 2, `Expected both box & ashcan -> box, got ${JSON.stringify(extracted.map(x => x.class))}`);
+    });
+
+    test('V22-01: Cranium-centered ear midpoint + cervical forward clamp keep upright CCTV head centered above shoulders', () => {
+      const pts = Array.from({ length: 17 }, () => ({ score: 0, world: [0, 0, -3] }));
+      for (const [i, w] of Object.entries({
+        0: [0, 1.68, -2.72], // nose jutting forward 28cm
+        3: [-0.07, 1.69, -3.0], 4: [0.07, 1.69, -3.0], // ears directly over spine
+        5: [-0.20, 1.44, -3.0], 6: [0.20, 1.44, -3.0],
+        11: [-0.13, 0.94, -3.0], 12: [0.13, 0.94, -3.0],
+        13: [-0.13, 0.48, -3.0], 14: [0.13, 0.48, -3.0],
+        15: [-0.13, 0.02, -3.0], 16: [0.13, 0.02, -3.0]
+      })) pts[i] = { score: 0.95, world: w };
+      const mesh = R.humanMesh({ points: pts }, cfg);
+      assert(mesh && mesh.vertices > 300 && mesh.vertices < 1500, `Unexpected vertex count ${mesh?.vertices}`);
+      // Inspect highest head vertices (excluding hair/nose?): mean Z of upper-head vertices > -3.0 should stay near spine Z=-3.0
+      let sumZ = 0, cnt = 0;
+      for (let i = 0; i < mesh.positions.length; i += 3) {
+        if (mesh.positions[i + 1] > 1.65) { sumZ += mesh.positions[i + 2]; cnt++; }
+      }
+      const meanHeadZ = sumZ / Math.max(1, cnt);
+      assert(cnt > 10 && Math.abs(meanHeadZ - (-3.0)) < 0.09, `Head drifted too far forward from spine: meanZ=${meanHeadZ.toFixed(3)}`);
+    });
+
+    test('V22-02: Offline font stack and static /api/health contract avoid blocking CDN dependencies', () => {
+      const readSync = (u) => { const x = new XMLHttpRequest(); x.open('GET', u, false); x.send(null); return x; };
+      const cssXhr = readSync('./style.css');
+      assert.equal(cssXhr.status, 200, 'style.css should load with HTTP 200');
+      assert(!cssXhr.responseText.includes('fonts.googleapis.com'), 'style.css should not block on fonts.googleapis.com @import');
+      const healthXhr = readSync('./api/health');
+      assert.equal(healthXhr.status, 200, 'dist/api/health fallback should respond 200');
+      const health = JSON.parse(healthXhr.responseText);
+      assert(health && typeof health.protocol === 'number', 'dist/api/health must return valid JSON metadata');
+    });
+
+    // Render report
+    const passed = results.filter(r => r.pass).length;
+    const failed = results.length - passed;
+    const sumEl = document.getElementById('summary');
+    sumEl.className = 'summary ' + (failed === 0 ? 'pass-bg' : 'fail-bg');
+    sumEl.textContent = failed === 0
+      ? `ALL ${passed}/${results.length} TESTS PASSED`
+      : `FAILED: ${failed} failed, ${passed}/${results.length} passed`;
+    window.__TEST_RESULTS__ = { passed, failed, total: results.length, results };
+
+    const host = document.getElementById('results');
+    for (const r of results) {
+      const row = document.createElement('div');
+      row.className = 'row';
+      row.innerHTML = `<span>${r.name}</span><span class="${r.pass ? 'ok' : 'err'}">${r.pass ? 'PASS' : 'FAIL: ' + r.error}</span>`;
+      host.appendChild(row);
+    }
+  </script>
+</body>
+</html>

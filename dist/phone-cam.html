@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="theme-color" content="#0d1015">
+  <title>Spatial Lab • Camera Điện Thoại Không Dây</title>
+  <style>
+    :root{color-scheme:dark;--bg:#0b0f14;--panel:#131921e6;--border:#293440;--green:#c9f77a;--cyan:#74d9dd;--red:#ff6b6b;--muted:#8fa3b0}
+    *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+    html,body{margin:0;height:100%;height:100dvh;background:var(--bg);color:#eef4f7;font-family:system-ui,-apple-system,'Be Vietnam Pro',sans-serif;overflow:hidden}
+    .stage{position:relative;width:100%;height:100%;display:flex;flex-direction:column;justify-content:space-between;background:#070a0e}
+    video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;background:#070a0e}
+    .hud-top{position:relative;z-index:2;padding:max(12px,env(safe-area-inset-top)) 14px 10px;background:linear-gradient(180deg,rgba(8,12,17,.88),rgba(8,12,17,0));display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+    .brand{display:flex;align-items:center;gap:8px;font-weight:700;font-size:15px}
+    .brand span{display:inline-grid;place-items:center;width:26px;height:26px;border-radius:7px;background:var(--green);color:#111;font-size:16px}
+    .pill{font-size:11px;padding:5px 10px;border-radius:999px;background:var(--panel);border:1px solid var(--border);color:#cfe0e8;display:inline-flex;align-items:center;gap:6px}
+    .pill.live{border-color:#68b84c;background:#172814d8;color:var(--green)}
+    .pill.warn{border-color:#c78d42;background:#2b1f10dd;color:#ffd08a}
+    .hud-mid{position:relative;z-index:2;margin:auto 16px;padding:18px;border-radius:14px;background:var(--panel);border:1px solid var(--border);backdrop-filter:blur(10px);text-align:center;max-width:420px;align-self:center}
+    .hud-mid h2{margin:0 0 8px;font-size:18px;color:var(--green)}
+    .hud-mid p{margin:6px 0;font-size:13px;line-height:1.55;color:#c2d2dc}
+    .hud-bottom{position:relative;z-index:2;padding:12px 14px max(16px,env(safe-area-inset-bottom));background:linear-gradient(0deg,rgba(8,12,17,.94) 65%,rgba(8,12,17,0));display:flex;flex-direction:column;gap:10px}
+    .controls-row{display:flex;align-items:center;justify-content:center;gap:10px;flex-wrap:wrap}
+    button,select{font:inherit;border:1px solid var(--border);border-radius:12px;background:#18212be6;color:#ecf4f8;padding:11px 14px;font-size:13px;font-weight:600;cursor:pointer}
+    button.primary{background:var(--green);color:#14200e;border-color:var(--green);padding:13px 20px;font-size:14px}
+    button.stop{background:#3a191c;border-color:#c94d54;color:#ffb4b4}
+    button.hd{background:#192832;border-color:#448a96;color:#9df2f7}
+    button:disabled{opacity:.45;cursor:not-allowed}
+    .meta-row{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;color:var(--muted)}
+    select{padding:8px 10px;font-size:12px;max-width:52vw}
+    a.mobile-studio-link{color:var(--cyan);text-decoration:none;font-weight:600}
+  </style>
+</head>
+<body>
+<div class="stage">
+  <video id="preview" playsinline muted autoplay></video>
+
+  <div class="hud-top">
+    <div class="brand"><span>◈</span> Spatial Phone Cam</div>
+    <div id="conn-pill" class="pill">● Phòng: <b id="room-label">studio1</b></div>
+    <div id="fps-pill" class="pill">Sẵn sàng</div>
+  </div>
+
+  <div id="start-card" class="hud-mid">
+    <h2>Dùng Camera Điện Thoại Cho Bản Sao Số 3D</h2>
+    <p id="card-msg">Quay camera sau góc rộng quanh phòng, người ngồi ghế/sofa, bàn làm việc… để máy tính dựng & cập nhật không gian 3D theo thời gian thực.</p>
+    <div id="http-warning" hidden style="margin:12px 0;padding:10px;border-radius:10px;background:#332212;border:1px solid #d4963f;font-size:12px;color:#ffe0a8">
+      Trình duyệt chặn camera khi mở qua HTTP. Hãy chuyển sang HTTPS nội bộ rồi bấm Tiếp tục!
+      <div style="margin-top:8px"><button id="go-https" class="primary" type="button">🔒 Mở bản HTTPS ngay</button></div>
+    </div>
+    <div style="margin-top:14px;display:flex;gap:10px;justify-content:center;flex-wrap:wrap">
+      <button id="btn-start" class="primary" type="button">◉ Bật Camera Sau & Truyền</button>
+    </div>
+    <p style="margin-top:12px;font-size:11px;color:#8ea1ad">
+      Hoặc <a id="studio-link" class="mobile-studio-link" href="./">Mở thẳng giao diện 3D trên ĐT ↗</a>
+    </p>
+  </div>
+
+  <div class="hud-bottom">
+    <div class="meta-row">
+      <label style="display:flex;align-items:center;gap:6px">
+        Ống kính:
+        <select id="lens-select"><option value="environment">Camera sau (mặc định)</option><option value="user">Camera trước</option></select>
+      </label>
+      <label style="display:flex;align-items:center;gap:6px">
+        Tốc độ:
+        <select id="res-select">
+          <option value="512">Nhanh · 512px</option>
+          <option value="640" selected>Chuẩn · 640px</option>
+          <option value="800">Nét · 800px</option>
+        </select>
+      </label>
+    </div>
+    <div class="controls-row">
+      <button id="btn-flip" type="button" disabled>🔄 Đổi Cam</button>
+      <button id="btn-toggle" class="primary" type="button" disabled>▶ Truyền về PC</button>
+      <button id="btn-hd" class="hd" type="button" disabled title="Gửi 1 khung nét để PC khóa lại khung phòng 3D ở góc mới">◈ Khóa phòng 3D</button>
+      <button id="btn-stop" class="stop" type="button" hidden>■ Tắt</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+const room = (params.get('room') || 'studio1').replace(/[^a-zA-Z0-9_-]/g, '') || 'studio1';
+$('room-label').textContent = room;
+$('studio-link').href = './?room=' + encodeURIComponent(room);
+
+let stream = null, streaming = false, sending = false, seq = 0;
+let currentFacing = 'environment', currentDeviceId = null;
+let fpsWin = [], lastKb = 0, lastRtt = 0;
+const capCanvas = document.createElement('canvas');
+const capCtx = capCanvas.getContext('2d', { willReadFrequently: false });
+
+async function checkSecure() {
+  if (window.isSecureContext) return;
+  $('http-warning').hidden = false;
+  $('btn-start').disabled = true;
+  try {
+    const r = await fetch('/api/lan-info', { cache: 'no-store' });
+    const info = await r.json();
+    const target = `https://${info.hostIp || location.hostname}:${info.httpsPort || 8443}/phone-cam.html?room=${encodeURIComponent(room)}`;
+    $('go-https').onclick = () => { location.href = target; };
+  } catch {
+    $('go-https').onclick = () => { location.href = `https://${location.hostname}:8443/phone-cam.html?room=${encodeURIComponent(room)}`; };
+  }
+}
+
+async function populateLenses() {
+  if (!navigator.mediaDevices?.enumerateDevices) return;
+  const devs = await navigator.mediaDevices.enumerateDevices();
+  const cams = devs.filter(d => d.kind === 'videoinput');
+  if (cams.length < 2) return;
+  const sel = $('lens-select');
+  sel.replaceChildren();
+  cams.forEach((c, idx) => {
+    const opt = document.createElement('option');
+    opt.value = 'id:' + c.deviceId;
+    opt.textContent = c.label || `Camera ${idx + 1}`;
+    if (c.deviceId === currentDeviceId) opt.selected = true;
+    sel.append(opt);
+  });
+}
+
+async function openCam() {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    $('card-msg').textContent = 'Trình duyệt cần mở bằng HTTPS để dùng camera. Hãy bấm nút Mở bản HTTPS phía trên.';
+    return;
+  }
+  if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+  const videoConstraint = currentDeviceId
+    ? { deviceId: { exact: currentDeviceId }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } }
+    : { facingMode: { ideal: currentFacing }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } };
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: videoConstraint });
+  } catch {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: true });
+  }
+  const track = stream.getVideoTracks()[0];
+  currentDeviceId = track?.getSettings?.().deviceId || null;
+  $('preview').srcObject = stream;
+  await $('preview').play();
+  $('start-card').hidden = true;
+  $('btn-flip').disabled = false;
+  $('btn-toggle').disabled = false;
+  $('btn-hd').disabled = false;
+  $('btn-stop').hidden = false;
+  await populateLenses();
+  startStream();
+}
+
+function startStream() {
+  streaming = true;
+  $('btn-toggle').textContent = '⏸ Tạm dừng truyền';
+  $('btn-toggle').classList.remove('primary');
+  pumpLoop();
+}
+
+function pauseStream() {
+  streaming = false;
+  $('btn-toggle').textContent = '▶ Tiếp tục truyền';
+  $('btn-toggle').classList.add('primary');
+  $('fps-pill').textContent = 'Đã tạm dừng';
+  $('fps-pill').className = 'pill warn';
+}
+
+async function sendOneFrame(hd = false) {
+  const v = $('preview');
+  if (!v.videoWidth || !v.videoHeight) return;
+  const maxEdge = hd ? 896 : Number($('res-select').value || 640);
+  const scale = Math.min(1, maxEdge / Math.max(v.videoWidth, v.videoHeight));
+  const w = Math.max(16, Math.round(v.videoWidth * scale));
+  const h = Math.max(16, Math.round(v.videoHeight * scale));
+  if (capCanvas.width !== w || capCanvas.height !== h) {
+    capCanvas.width = w; capCanvas.height = h;
+  }
+  capCtx.drawImage(v, 0, 0, w, h);
+  const blob = await new Promise(res => capCanvas.toBlob(res, 'image/jpeg', hd ? 0.88 : 0.72));
+  if (!blob) return;
+  lastKb = Math.round(blob.size / 1024);
+  const t0 = performance.now();
+  const url = `/api/cam/push?room=${encodeURIComponent(room)}&w=${w}&h=${h}&facing=${encodeURIComponent(currentFacing)}&hd=${hd ? '1' : '0'}&seq=${++seq}`;
+  const res = await fetch(url, { method: 'POST', body: blob, cache: 'no-store' });
+  const data = await res.json();
+  lastRtt = Math.round(performance.now() - t0);
+  const now = performance.now();
+  fpsWin.push(now);
+  fpsWin = fpsWin.filter(t => now - t < 2500);
+  const fps = fpsWin.length > 1 ? ((fpsWin.length - 1) * 1000 / (now - fpsWin[0])).toFixed(1) : '—';
+  $('fps-pill').textContent = `${fps} FPS · ${lastKb} KB · ${lastRtt} ms`;
+  $('fps-pill').className = data.pcConnected ? 'pill live' : 'pill warn';
+  $('conn-pill').textContent = data.pcConnected ? `● Đã nối PC (${room})` : `○ Chờ PC bấm Nhận (${room})`;
+  $('conn-pill').className = data.pcConnected ? 'pill live' : 'pill warn';
+}
+
+async function pumpLoop() {
+  while (streaming && stream) {
+    if (!sending && !document.hidden) {
+      sending = true;
+      try { await sendOneFrame(false); } catch (e) {
+        $('fps-pill').textContent = 'Mất kết nối LAN';
+        $('fps-pill').className = 'pill warn';
+        await new Promise(r => setTimeout(r, 350));
+      } finally { sending = false; }
+    }
+    await new Promise(r => setTimeout(r, 12));
+  }
+}
+
+$('btn-start').onclick = async () => {
+  try { await openCam(); } catch (e) {
+    $('card-msg').textContent = 'Không mở được camera: ' + (e.message || e.name) + '. Hãy cấp quyền Camera trong trình duyệt.';
+  }
+};
+$('btn-flip').onclick = async () => {
+  currentDeviceId = null;
+  currentFacing = currentFacing === 'environment' ? 'user' : 'environment';
+  await openCam();
+};
+$('lens-select').onchange = async () => {
+  const v = $('lens-select').value;
+  if (v.startsWith('id:')) currentDeviceId = v.slice(3);
+  else { currentDeviceId = null; currentFacing = v; }
+  await openCam();
+};
+$('btn-toggle').onclick = () => streaming ? pauseStream() : startStream();
+$('btn-hd').onclick = () => sendOneFrame(true).catch(() => {});
+$('btn-stop').onclick = () => {
+  streaming = false;
+  stream?.getTracks().forEach(t => t.stop()); stream = null;
+  $('preview').srcObject = null;
+  $('start-card').hidden = false;
+  $('btn-flip').disabled = true; $('btn-toggle').disabled = true; $('btn-hd').disabled = true; $('btn-stop').hidden = true;
+};
+
+window.addEventListener('pagehide', () => { streaming = false; stream?.getTracks().forEach(t => t.stop()); });
+checkSecure();
+</script>
+</body>
+</html>

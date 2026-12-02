@@ -1,0 +1,6 @@
+.venv/
+.netlify/
+weights/
+__pycache__/
+*.pyc
+*.log
