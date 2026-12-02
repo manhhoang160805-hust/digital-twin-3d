@@ -1,5 +1,5 @@
-import {createRenderer} from './renderer.js';
-import {fitFloor,projectFloor,standingPosition} from './floor-map.js';
+import {createRenderer} from './renderer.js?v=24';
+import {fitFloor,projectFloor,standingPosition} from './floor-map.js?v=24';
 const $=id=>document.getElementById(id),C=CVCore,TWIN=globalThis.TwinEngine,clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
 const names={
   person:'Người',chair:'Ghế',laptop:'Laptop',bottle:'Chai',cup:'Cốc','dining table':'Bàn',
