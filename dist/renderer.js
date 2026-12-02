@@ -483,7 +483,11 @@ function webgl(T,OrbitControls,vp,onSelect,onStats){
         og.setAttribute('position',new T.BufferAttribute(cloud.occludedMesh.positions,3));
         og.setAttribute('color',new T.BufferAttribute(cloud.occludedMesh.colors,3));
         og.setIndex(new T.BufferAttribute(cloud.occludedMesh.indices,1));
-        og.computeVertexNormals();
+        if(cloud.occludedMesh.normals?.length===cloud.occludedMesh.positions.length){
+          og.setAttribute('normal',new T.BufferAttribute(cloud.occludedMesh.normals,3));
+        }else{
+          og.computeVertexNormals();
+        }
         occludedMeshObj=new T.Mesh(og,new T.MeshStandardMaterial({
           vertexColors:true,side:T.DoubleSide,roughness:.95,flatShading:false,
           polygonOffset:true,polygonOffsetFactor:1,polygonOffsetUnits:1

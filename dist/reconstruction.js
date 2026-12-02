@@ -1114,19 +1114,38 @@ function buildOcclusionAndRoom(cloud,occludedPerson,planes,cfg,droppedGap=null){
         }
       }
     }
+    const planeNormalAt=(pid,vPos)=>{
+      let n=pid>=0&&pid<planes.length?[...planes[pid].normal]
+        :pid===100?[0,0,1]:pid===101?[0,1,0]:pid===102?[0,-1,0]:pid===103?[1,0,0]:pid===104?[-1,0,0]:[0,0,1];
+      if(dot(n,sub(origin,vPos))<0)n=mul(n,-1);
+      return n;
+    };
     const remap=new Int32Array(cloud.count).fill(-1);
-    const pos=[],col=[],idx=[];
+    const pos=[],col=[],normArr=[],idx=[];
     for(let i=0;i<cloud.count;i++){
       if(!include[i])continue;
       remap[i]=pos.length/3;
+      let vx,vy,vz,pid=hitPlaneId[i];
       if(occDilated[i]){
         const r=rayAt(cloud.uvs[i*2],cloud.uvs[i*2+1]),t=filledT[i];
-        pos.push(origin[0]+r[0]*t,origin[1]+r[1]*t,origin[2]+r[2]*t);
+        vx=origin[0]+r[0]*t;vy=origin[1]+r[1]*t;vz=origin[2]+r[2]*t;
+        pos.push(vx,vy,vz);
         col.push(cloud.colors[i*3],cloud.colors[i*3+1],cloud.colors[i*3+2]);
       }else{
-        pos.push(cloud.positions[i*3],cloud.positions[i*3+1],cloud.positions[i*3+2]);
+        vx=cloud.positions[i*3];vy=cloud.positions[i*3+1];vz=cloud.positions[i*3+2];
+        pos.push(vx,vy,vz);
         col.push(cloud.colors[i*3]*.95,cloud.colors[i*3+1]*.96,cloud.colors[i*3+2]*.98);
+        const ix=i%W,iy=(i/W)|0;
+        for(const [dx,dy] of [[-1,0],[1,0],[0,-1],[0,1]]){
+          const nx=ix+dx,ny=iy+dy;
+          if(nx>=0&&ny>=0&&nx<W&&ny<H){
+            const ni=ny*W+nx;
+            if(occDilated[ni]&&hitPlaneId[ni]>=0){pid=hitPlaneId[ni];break;}
+          }
+        }
       }
+      const nVec=planeNormalAt(pid,[vx,vy,vz]);
+      normArr.push(nVec[0],nVec[1],nVec[2]);
     }
     const vertPos=ri=>[pos[ri*3],pos[ri*3+1],pos[ri*3+2]];
     const addTri=(a,b,c)=>{
@@ -1149,6 +1168,7 @@ function buildOcclusionAndRoom(cloud,occludedPerson,planes,cfg,droppedGap=null){
       occludedMesh={
         positions:new Float32Array(pos),
         colors:new Float32Array(col),
+        normals:new Float32Array(normArr),
         indices:new Uint32Array(idx),
         count:pos.length/3,
         inpaintedCells:occludedCount
@@ -1484,6 +1504,8 @@ function sceneGeometry(cloud,semantic,bodyMask,cfg){
     if(Math.max(za,zb,zc)-minZ>=minZ*(isStruct?.14:.085))continue;
     const e1=sub(pb,pa),e2=sub(pc,pa),e3=sub(pc,pb);
     const maxEdge=Math.max(len(e1),len(e2),len(e3));
+    const onBorder=[a,b,c].some(v=>{const gx=v%gW,gy=(v/gW)|0;return gx===0||gx===gW-1||gy===0||gy===gH-1;});
+    if(onBorder&&(Math.max(za,zb,zc)-minZ>=minZ*.085||maxEdge>Math.max(.26,minZ*.11)))continue;
     if(maxEdge>Math.max(isStruct?.42:.28,minZ*(isStruct?.16:.115)))continue;
     if(maxEdge>.15){
       const triN=norm(cross(e1,e2));
@@ -1875,7 +1897,7 @@ function placeInRoom(items,cfg,room){
     };
 
     if(sup!=='sitting'&&sup!=='lying'){
-      const isUpperBodyOnly=!ankles.length&&!hips.length&&(Boolean(p.viewpoint&&/Cận cảnh/.test(p.viewpoint.framing))||[5,6,0].some(good));
+      const isUpperBodyOnly=!ankles.length&&(!knees.length||Boolean(p.viewpoint&&/Cận cảnh|Bán thân/.test(p.viewpoint.framing)))&&[5,6,0].some(good);
       if(sup==='unknown'&&isUpperBodyOnly){
         let minVisY=Infinity,maxVisY=-Infinity;
         for(const q of k){
@@ -1883,12 +1905,13 @@ function placeInRoom(items,cfg,room){
           minVisY=Math.min(minVisY,q.world[1]);
           maxVisY=Math.max(maxVisY,q.world[1]);
         }
-        if(Number.isFinite(minVisY)&&minVisY<floorY+.36*s){
-          const liftY=(floorY+.36*s)-minVisY;
+        const targetFloorClear=hips.length?(floorY+.68*s):(floorY+.82*s);
+        if(Number.isFinite(minVisY)&&minVisY<targetFloorClear){
+          const liftY=targetFloorClear-minVisY;
           moveItem(p,[0,liftY,0]);
           if(Number.isFinite(maxVisY))maxVisY+=liftY;
         }
-        const ceilLimit=room?room.bounds.ceilY-.12:floorY+1.85*s;
+        const ceilLimit=room?room.bounds.ceilY-.10:floorY+1.88*s;
         if(Number.isFinite(maxVisY)&&maxVisY>ceilLimit){
           moveItem(p,[0,ceilLimit-maxVisY,0]);
         }

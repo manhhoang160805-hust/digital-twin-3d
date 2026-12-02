@@ -1374,6 +1374,63 @@
       assert(panned.recalibrate, `Expected recalibrate=true on spatial background shift (drift=${panned.drift.toFixed(3)})`);
     });
 
+    test('V24-01: Close-up upper-body webcam person stays elevated off floor even when hips are visible', () => {
+      const pts = Array.from({ length: 17 }, () => ({ score: 0.05, inFrame: false, world: [0, 0, -1.2] }));
+      pts[0] = { score: 0.95, inFrame: true, world: [0, 0.55, -1.2] };
+      pts[5] = { score: 0.95, inFrame: true, world: [-0.2, 0.30, -1.2] };
+      pts[6] = { score: 0.95, inFrame: true, world: [0.2, 0.30, -1.2] };
+      pts[11] = { score: 0.85, inFrame: true, world: [-0.13, -0.20, -1.2] };
+      pts[12] = { score: 0.85, inFrame: true, world: [0.13, -0.20, -1.2] };
+      const person = {
+        id: 'P1', class: 'person', bbox: [180, 60, 280, 400], points: pts,
+        x: 0, y: 0.15, z: -1.2, depth: 1.2,
+        posture: { support: 'unknown', label: 'Bán thân · vai-cổ thẳng' },
+        viewpoint: { framing: 'Cận cảnh đầu-vai' }
+      };
+      const placed = R.placeInRoom([person], cfg, { bounds: { floorY: 0, ceilY: 2.6, leftX: -2, rightX: 2, backZ: -4, frontZ: -0.1 }, confirmed: { floor: true } });
+      const resP = placed.find(x => x.id === 'P1');
+      assert.equal(resP.placement, 'bán thân trước camera');
+      const minVisY = Math.min(...[0, 5, 6, 11, 12].map(i => resP.points[i].world[1]));
+      assert(minVisY >= 0.50, `Close-up upper body should remain elevated above floor (>=0.50), got ${minVisY.toFixed(2)}`);
+    });
+
+    test('V24-02: contextualPosture promotes sofa loungers to couch while keeping spread-leg floor sitters on floor', () => {
+      const sofa = { id: 'S3', class: 'couch', name: 'Sofa', bbox: [40, 200, 260, 180], score: 0.8 };
+      const mkSitter = (legs, hipY) => ({
+        id: 'P1', class: 'person', bbox: [90, 170, 130, 190], rawBbox: [90, 170, 130, 190],
+        keypoints: Object.assign(Array.from({ length: 17 }, () => ({ x: 150, y: hipY, score: 0.9 })), { 11: { x: 140, y: hipY, score: 0.9 }, 12: { x: 160, y: hipY, score: 0.9 } }),
+        posture: { support: 'sitting', label: 'Ngồi bệt · ' + legs, reason: 'test', style: { seat: 'floor', legs, trunk: 'ngả lưng' } }
+      });
+      const lounger = CVCore.contextualPosture(mkSitter('duỗi thẳng chân', 250), { objects: [sofa] });
+      assert.equal(lounger.style.seat, 'chair', 'Stretched-leg sofa lounger should promote to seat');
+      assert.equal(lounger.seatId, 'S3', 'Lounger should claim Sofa S3');
+      const floorSitter = CVCore.contextualPosture(mkSitter('dạng chân', 250), { objects: [sofa] });
+      assert.equal(floorSitter.style.seat, 'floor', 'Spread-leg floor sitter must stay on floor');
+      assert.equal(floorSitter.seatId, null, 'Floor sitter must not claim Sofa S3');
+    });
+
+    test('V24-03: sceneGeometry emits plane-aligned finite unit normals on occludedMesh', () => {
+      const W = 24, H = 18, count = W * H;
+      const positions = new Float32Array(count * 3), colors = new Float32Array(count * 3).fill(0.75);
+      const uvs = new Float32Array(count * 2), depths = new Float32Array(count), map = new Uint16Array(count), indices = [];
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+        const i = y * W + x;
+        uvs[i * 2] = x / (W - 1); uvs[i * 2 + 1] = y / (H - 1);
+        positions[i * 3] = (uvs[i * 2] - 0.5) * 4.0; positions[i * 3 + 1] = 2.2 - (y / (H - 1)) * 2.2; positions[i * 3 + 2] = -3.8;
+        depths[i] = 3.8;
+        map[i] = (x >= 9 && x <= 14 && y >= 5 && y <= 14) ? 1 : 0; // wall=0, person=1
+        if (x < W - 1 && y < H - 1) indices.push(i, i + 1, i + W, i + 1, i + W + 1, i + W);
+      }
+      const cloud = { count, width: W, height: H, positions, colors, uvs, depths, indices: Uint32Array.from(indices) };
+      R.sceneGeometry(cloud, { width: W, height: H, map, labels: ['wall', 'person'] }, null, { ...cfg, completeRoom: true });
+      const nm = cloud.occludedMesh?.normals;
+      assert(nm && nm.length === cloud.occludedMesh.positions.length, 'occludedMesh.normals length must match positions');
+      for (let k = 0; k < nm.length; k += 3) {
+        const L = Math.hypot(nm[k], nm[k + 1], nm[k + 2]);
+        assert(Number.isFinite(L) && L > 0.98 && L < 1.02, `Expected unit normal, got length=${L}`);
+      }
+    });
+
     // Render report
     const passed = results.filter(r => r.pass).length;
     const failed = results.length - passed;

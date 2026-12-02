@@ -1550,9 +1550,11 @@ function contextualPosture(o,ctx={}){
     let adjStyle={...(base.style||{trunk:trunkStyle,legs:'',seat:'chair'})};
     let adjLabel=base.label;
     // A person seated behind a desk or directly on a single chair is chair-seated, never floor-sitting under a desk.
-    // Do NOT let a wide sofa behind a floor rug steal a genuine cross-legged floor-sitter!
+    // Promote sofa-lounging with stretched legs when hips are elevated inside couch cushion; never steal cross-legged floor-sitters!
     const strongChair=seat&&seat.class!=='couch'&&overlapFraction(lower,seat.bbox)>.35;
-    if(adjStyle.seat==='floor'&&(desk||strongChair)){
+    const hipScreenY=o.keypoints?.[11]?.y??o.keypoints?.[12]?.y??(b[1]+b[3]*.55);
+    const strongSofa=seat&&seat.class==='couch'&&overlapFraction(lower,seat.bbox)>.45&&adjStyle.legs!=='bắt chéo'&&adjStyle.legs!=='dạng chân'&&hipScreenY<seat.bbox[1]+seat.bbox[3]*.85;
+    if(adjStyle.seat==='floor'&&(desk||strongChair||strongSofa)){
       adjStyle.seat='chair';
       adjLabel='Ngồi'+(adjStyle.trunk?' '+adjStyle.trunk:'')+(adjStyle.legs?' · '+adjStyle.legs:'');
     }
