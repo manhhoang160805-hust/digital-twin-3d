@@ -72,7 +72,7 @@ function shapeFromMask(o,mask,cfg){
       if(widths.every(d=>d>=6&&d<sw*1.05))torso.push((widths[0]+widths[1])/(2*sw));
     }
   }
-  const torsoScale=torso.length?clamp(torso.sort((a,b)=>a-b)[Math.floor(torso.length/2)]/.46,.75,1.42):1;
+  const torsoScale=torso.length?clamp(torso.sort((a,b)=>a-b)[Math.floor(torso.length/2)]/.46,.88,1.12):1;
   return Object.keys(radii).length||torso.length?{radii,torsoScale,method:'BodyPix 24 parts · visible widths; thickness prior',time:Date.now()}:null;
 }
 
@@ -403,16 +403,26 @@ function humanMesh(o,cfg){
   clampPairSym(5,6,.20*H,.28*H);
   clampPairSym(11,12,.13*H,.20*H);
 
-  // Regularize torso spine axis [5,6]<->[11,12] while anchoring pelvis position
+  // Regularize torso spine axis [5,6]<->[11,12] while anchoring pelvis position & preventing horizontal ragdoll tilt when seated/standing
   if([5,6,11,12].every(wGood)){
     const hipMid=mix(P(11),P(12),.5),shoMid=mix(P(5),P(6),.5);
-    const spine=sub(shoMid,hipMid),spLen=len(spine);
+    let spine=sub(shoMid,hipMid),spLen=len(spine);
     if(spLen>1e-3){
       const spTgt=clamp(spLen,.25*H,.34*H);
-      if(Math.abs(spTgt-spLen)>.005){
-        const newSho=add(hipMid,mul(spine,spTgt/spLen));
-        const delta=sub(newSho,shoMid);
+      let spDir=mul(spine,1/spLen);
+      const isSupLying=o.posture?.support==='lying';
+      const isSeated=o.posture?.support==='sitting';
+      const minSpY=isSeated?.78:.55,tgtSpY=isSeated?.86:.68;
+      if(!isSupLying&&spDir[1]<minSpY){
+        const hMag=Math.hypot(spDir[0],spDir[2]);
+        const maxH=Math.sqrt(1-tgtSpY*tgtSpY);
+        spDir=hMag>1e-4?[spDir[0]/hMag*maxH,tgtSpY,spDir[2]/hMag*maxH]:[0,1,0];
+      }
+      const newSho=add(hipMid,mul(spDir,spTgt));
+      const delta=sub(newSho,shoMid);
+      if(len(delta)>.005){
         shiftChild(5,delta);shiftChild(6,delta);
+        for(const ci of [0,1,2,3,4,7,8,9,10])shiftChild(ci,delta);
       }
     }
   }
@@ -513,57 +523,70 @@ function humanMesh(o,cfg){
     }
   }
 
-  let side=[1,0,0],width=.36;
+  let side=[1,0,0],width=.235*H;
   if(wGood(5)&&wGood(6)){
     side=norm(sub(P(6),P(5)));
-    width=clamp(len(sub(P(6),P(5))),.28,.48);
+    width=clamp(len(sub(P(6),P(5))),.21*H,.26*H);
   }else if(wGood(11)&&wGood(12)){
     side=norm(sub(P(12),P(11)));
-    width=clamp(len(sub(P(12),P(11)))*1.45,.28,.48);
+    width=clamp(len(sub(P(12),P(11)))*1.42,.21*H,.26*H);
   }else if(o.viewpoint?.headBasis){
     side=mul(o.viewpoint.headBasis.right,-1);
-    width=.36;
+    width=.235*H;
   }
 
-  const trunkScale=o.bodyShape?.torsoScale||1;
+  const trunkScale=clamp(o.bodyShape?.torsoScale||1,.88,1.12);
   let torsoUp=[0,1,0];
+  let synthHipL=null,synthHipR=null;
   if([5,6,11,12].every(wGood)){
     // Full torso + deltoid shoulder yoke + pelvis cap with smooth shoulder-to-hip twist
     const hip=mix(P(11),P(12),.5),shoulder=mix(P(5),P(6),.5);
     torsoUp=norm(sub(shoulder,hip));
     const sideHip=norm(sub(P(12),P(11))),sideSho=norm(sub(P(6),P(5)));
-    const hw=clamp(len(sub(P(12),P(11)))*.64,width*.34,width*.58);
+    const hw=clamp(len(sub(P(12),P(11)))*.64,width*.34,width*.54);
     const trunkRings=[
-      [0,hw*.96,width*.28],
-      [.16,hw*1.04,width*.31],
-      [.40,width*.39,width*.26],
-      [.68,width*.49,width*.32],
-      [.88,width*.54,width*.30],
-      [1,width*.44,width*.22]
+      [0,hw*.96,width*.27],
+      [.16,hw*1.02,width*.30],
+      [.40,width*.38,width*.25],
+      [.68,width*.47,width*.30],
+      [.88,width*.51,width*.28],
+      [1,width*.42,width*.21]
     ];
     tube(hip,shoulder,trunkRings.map(([t,x,z])=>[t,x*trunkScale,z]),sideHip,0,10,sideSho);
-    tube(P(5),P(6),[[0,.068,.072],[.5,.092,.096],[1,.068,.072]],torsoUp,0,8);
+    tube(P(5),P(6),[[0,.065,.068],[.5,.088,.092],[1,.065,.068]],torsoUp,0,8);
     tube(P(11),P(12),[[0,hw*.38,hw*.35],[.5,hw*.44,hw*.39],[1,hw*.38,hw*.35]],torsoUp,0,8);
     for(const hi of [11,12])jointBall(P(hi),hw*.36,hw*.36,hw*.36,sideHip,torsoUp,6,6);
   }else if([5,6].every(wGood)){
     // Upper-body / desk view: shoulders visible while hips are outside frame or occluded.
     const shoulder=mix(P(5),P(6),.5);
-    const f=cfg.width/(2*Math.tan(cfg.fov*Math.PI/360));
-    const cy=cfg.cameraHeight-(cfg.groundOffset||0);
-    const zTorso=Math.max(.25,-shoulder[2]);
-    const bottomPx=o.bbox?Math.min(cfg.height,o.bbox[1]+o.bbox[3]):cfg.height;
-    const minObservedY=cy-(bottomPx-cfg.height/2)*zTorso/f;
-    const drop=clamp(shoulder[1]-minObservedY,width*.42,width*1.18);
+    const seatedDesk=o.posture?.support==='sitting'&&o.posture?.style?.seat!=='floor'&&!o.proxy;
+    let drop;
+    if(seatedDesk){
+      drop=.30*H;
+    }else{
+      const f=cfg.width/(2*Math.tan(cfg.fov*Math.PI/360));
+      const cy=cfg.cameraHeight-(cfg.groundOffset||0);
+      const zTorso=Math.max(.25,-shoulder[2]);
+      const bottomPx=o.bbox?Math.min(cfg.height,o.bbox[1]+o.bbox[3]):cfg.height;
+      const minObservedY=cy-(bottomPx-cfg.height/2)*zTorso/f;
+      drop=clamp(shoulder[1]-minObservedY,width*.45,width*1.12);
+    }
     const chestBase=[shoulder[0],shoulder[1]-drop,shoulder[2]];
     torsoUp=norm(sub(shoulder,chestBase));
     const chestRings=[
-      [0,width*.41*trunkScale,width*.26],
-      [.35,width*.47*trunkScale,width*.30],
-      [.78,width*.53*trunkScale,width*.31],
-      [1,width*.44*trunkScale,width*.22]
+      [0,width*.39*trunkScale,width*.25],
+      [.35,width*.45*trunkScale,width*.29],
+      [.78,width*.50*trunkScale,width*.29],
+      [1,width*.42*trunkScale,width*.21]
     ];
     tube(chestBase,shoulder,chestRings,side,0,10);
-    tube(P(5),P(6),[[0,.065,.070],[.5,.090,.095],[1,.065,.070]],torsoUp,0,8);
+    tube(P(5),P(6),[[0,.064,.068],[.5,.086,.090],[1,.064,.068]],torsoUp,0,8);
+    if(seatedDesk){
+      const hw=.09*H;
+      synthHipL=add(chestBase,mul(side,-hw));
+      synthHipR=add(chestBase,mul(side,hw));
+      tube(synthHipL,synthHipR,[[0,.068,.064],[.5,.076,.070],[1,.068,.064]],torsoUp,6,8);
+    }
   }else if(wGood(0)&&o.bbox){
     // Close-up head + visible collar/shirt inside person bbox before BodyPix finishes.
     const head=P(0),rHead=clamp(H*.056,.082,.104);
@@ -664,6 +687,35 @@ function humanMesh(o,cfg){
   const all=o.landmarks;
   const yawRad=Number.isFinite(o.yaw)?o.yaw:(Number.isFinite(o.viewpoint?.bodyYaw)?o.viewpoint.bodyYaw*Math.PI/180:0);
   const footFwd=[Math.sin(yawRad),0,Math.cos(yawRad)];
+
+  // Synthesize natural seated thighs/shins/shoes when a chair-seated person's legs are hidden behind a desk
+  const floorBase=Number.isFinite(cfg.floorY)?cfg.floorY:0;
+  if(o.posture?.support==='sitting'&&o.posture?.style?.seat!=='floor'&&!o.proxy){
+    const sRatio=H/1.7;
+    const thighLen=.24*H;
+    const hipL=wGood(11)?P(11):synthHipL;
+    const hipR=wGood(12)?P(12):synthHipR;
+    for(const [hPt,kIdx,aIdx] of [[hipL,13,15],[hipR,14,16]]){
+      if(!hPt)continue;
+      const needThigh=!wGood(kIdx);
+      const needShin=!wGood(aIdx);
+      if(!needThigh&&!needShin)continue;
+      const kPt=wGood(kIdx)?P(kIdx):[hPt[0]+footFwd[0]*thighLen,Math.max(floorBase+.34*sRatio,hPt[1]-.035*sRatio),hPt[2]+footFwd[2]*thighLen];
+      if(needThigh){
+        const r0=.074*sRatio,r1=.052*sRatio;
+        tube(hPt,kPt,[[0,r0*.88,r0*.85],[.22,r0,r0*.92],[.66,(r0+r1)/2,(r0+r1)*.45],[1,r1,r1*.9]],side,6,8);
+        jointBall(kPt,.051*sRatio,.051*sRatio,.051*sRatio,side,torsoUp,6,6);
+      }
+      if(needShin){
+        const aPt=[kPt[0]+footFwd[0]*.035*sRatio,Math.max(floorBase+.04*sRatio,kPt[1]-.24*H),kPt[2]+footFwd[2]*.035*sRatio];
+        const r0=.050*sRatio,r1=.033*sRatio;
+        tube(kPt,aPt,[[0,r0*.88,r0*.85],[.22,r0,r0*.92],[.66,(r0+r1)/2,(r0+r1)*.45],[1,r1,r1*.9]],side,6,8);
+        const shoeA=[aPt[0]-footFwd[0]*.035*sRatio,aPt[1]-.022*sRatio,aPt[2]-footFwd[2]*.035*sRatio];
+        const shoeB=[aPt[0]+footFwd[0]*.13*sRatio,shoeA[1]+.005,aPt[2]+footFwd[2]*.13*sRatio];
+        tube(shoeA,shoeB,[[0,.038,.034],[.45,.042,.032],[1,.034,.022]],side,4,6);
+      }
+    }
+  }
   for(const [sideTag,wIdx,fIdx,aIdx,toeIdx] of [['L',9,19,15,31],['R',10,20,16,32]]){
     if(wGood(wIdx)){
       const handTip=(all?.[fIdx]?.score>=.42&&all[fIdx].world?.every(Number.isFinite))
@@ -1251,6 +1303,35 @@ function buildOcclusionAndRoom(cloud,occludedPerson,planes,cfg,droppedGap=null){
   clipInside(cloud.positions);
   if(occludedMesh)clipInside(occludedMesh.positions);
 
+  // 5. Floor-Anchored Canonical 3D Frame: shift entire room vertically so floorY === 0.00m
+  // and record exact camOriginY = cy + shiftY so cameraAligned(), lift(), and room stay 100% unified!
+  let shiftY=0;
+  if(Math.abs(B)>1e-3){
+    const rawCamY=cy-B;
+    shiftY=rawCamY<.40?-(cy-.40):rawCamY>4.2?-(cy-4.2):-B;
+  }
+  const shiftArrY=arr=>{if(!arr||Math.abs(shiftY)<1e-4)return;for(let i=1;i<arr.length;i+=3)arr[i]+=shiftY;};
+  if(Math.abs(shiftY)>=1e-4){
+    shiftArrY(cloud.positions);
+    if(occludedMesh)shiftArrY(occludedMesh.positions);
+    shiftArrY(roomShell.positions);
+    shiftArrY(roomShell.edges);
+    for(const fc of roomShell.faces){
+      fc.center[1]+=shiftY;
+      for(const pt of fc.pts)pt[1]+=shiftY;
+    }
+    for(const pl of planes){
+      pl.offset+=pl.normal[1]*shiftY;
+    }
+    roomShell.bounds.floorY=B+shiftY;
+    roomShell.bounds.ceilY=T+shiftY;
+  }
+  const exactCamY=cy+shiftY;
+  roomShell.camOriginY=exactCamY;
+  roomShell.floorShift=shiftY;
+  cloud.camOriginY=exactCamY;
+  cloud.floorShift=shiftY;
+
   return {occludedMesh,roomShell};
 }
 
@@ -1741,7 +1822,22 @@ function placeInRoom(items,cfg,room){
     o.d=clamp(o.d,b.d[0]*s,b.d[1]*s);
   };
   const rawObjects=items.filter(o=>o.class!=='person');
-  const persons=items.filter(o=>o.class==='person');
+  // Deduplicate box-only/proxy people that collide in 3D XZ with pose-tracked or higher-score people
+  const rawPersons=items.filter(o=>o.class==='person').sort((a,b)=>{
+    const qa=(a.points&&!a.proxy?20:0)+(a.has3D?5:0)+(a.score||0);
+    const qb=(b.points&&!b.proxy?20:0)+(b.has3D?5:0)+(b.score||0);
+    return qb-qa;
+  });
+  const persons=[];
+  for(const p of rawPersons){
+    const isWeak=!p.points||p.proxy;
+    const dup3d=persons.some(q=>{
+      const dXZ=Math.hypot(p.x-q.x,p.z-q.z);
+      const ov=p.bbox&&q.bbox?Math.max(C.iou(p.bbox,q.bbox),C.overlapFraction(p.bbox,q.bbox)*.8):0;
+      return isWeak?(dXZ<.55*s||ov>.42):(dXZ<.28*s&&ov>.55);
+    });
+    if(!dup3d)persons.push(p);
+  }
   const added=[];
 
   // Gravity-rectify tilted high-angle (CCTV) objects & human 3D joints into the room's leveled coordinate frame
@@ -2184,8 +2280,15 @@ function placeInRoom(items,cfg,room){
       const isWallMount=C.WALL_MOUNTED_CLASSES.has(o.class)&&(o.class!=='clock'||o.y>floorY+1.1*s);
       if(isWallMount){
         const dLeft=Math.abs(o.x-B.leftX),dRight=Math.abs(o.x-B.rightX),dBack=Math.abs(o.z-B.backZ);
-        if(dLeft<=dRight&&dLeft<=dBack){o.x=B.leftX+.05;o.yaw=Math.PI/2;o.z=clamp(o.z,B.backZ+.35,B.frontZ-.35);o.wallSide='leftWall';}
-        else if(dRight<=dLeft&&dRight<=dBack){o.x=B.rightX-.05;o.yaw=-Math.PI/2;o.z=clamp(o.z,B.backZ+.35,B.frontZ-.35);o.wallSide='rightWall';}
+        const roomW=Math.max(1,B.rightX-B.leftX);
+        const uCtr=o.bbox&&cfg.width?(o.bbox[0]+o.bbox[2]*.5)/cfg.width:.5;
+        let pickWall='backWall';
+        if(uCtr>.72&&dRight<roomW*.58&&dRight<=dBack*1.35)pickWall='rightWall';
+        else if(uCtr<.28&&dLeft<roomW*.58&&dLeft<=dBack*1.35)pickWall='leftWall';
+        else if(dLeft<=dRight&&dLeft<=dBack&&uCtr<.46)pickWall='leftWall';
+        else if(dRight<=dLeft&&dRight<=dBack&&uCtr>.54)pickWall='rightWall';
+        if(pickWall==='leftWall'){o.x=B.leftX+.05;o.yaw=Math.PI/2;o.z=clamp(o.z,B.backZ+.35,B.frontZ-.35);o.wallSide='leftWall';}
+        else if(pickWall==='rightWall'){o.x=B.rightX-.05;o.yaw=-Math.PI/2;o.z=clamp(o.z,B.backZ+.35,B.frontZ-.35);o.wallSide='rightWall';}
         else{o.z=B.backZ+.05;o.yaw=0;o.x=clamp(o.x,B.leftX+.35,B.rightX-.35);o.wallSide='backWall';}
         o.depth=Math.max(.2,-o.z);
         if(o.class==='door')o.y=floorY;
@@ -2308,17 +2411,17 @@ function placeInRoom(items,cfg,room){
       o.depth=Math.max(.2,-o.z);
       o.supportedBy=bestTable.id;
       o.placement=`trên ${bestTable.name||bestTable.class} ${bestTable.id}`;
-    }else if(o.y>floorY+.14&&o.class!=='pillow'){
-      // Never allow laptop/cup/book to float in mid-air: reuse or infer a floor-grounded support desk,
-      // but NEVER spawn foreground-blocking phantom tables or support high wall-mounted monitors!
+    }else if((o.y>floorY+.14||['laptop','tv','keyboard','mouse'].includes(o.class))&&o.class!=='pillow'){
+      // Never allow laptop/monitor/cup/book to float or drop onto the bare floor: reuse or infer a grounded desk,
+      // while still blocking close-up foreground tables and high wall-mounted TVs.
       let infT=inferredTables.find(t=>Math.hypot(t.x-o.x,t.z-o.z)<.85*s);
-      const nearSeated=persons.find(p=>p.posture?.support==='sitting'&&Math.hypot(p.x-o.x,p.z-o.z)<1.25*s);
-      const blockFgTable=o.y>floorY+1.32*s||(Math.abs(o.z)<1.85*s&&!nearSeated)||(o.class==='tv'&&!nearSeated);
+      const nearSeated=persons.find(p=>p.posture?.support==='sitting'&&Math.hypot(p.x-o.x,p.z-o.z)<1.35*s);
+      const blockFgTable=o.y>floorY+1.32*s||(Math.abs(o.z)<1.85*s&&!nearSeated)||(o.class==='tv'&&!nearSeated&&(Math.abs(o.z)<2.2*s||o.w>.85*s));
       if(!infT&&!blockFgTable&&(['laptop','keyboard','mouse','tv','cup','book'].includes(o.class)||nearSeated)){
         const tid=o.id+'-T';
         const tx=nearSeated?clamp(o.x,nearSeated.x-.75*s,nearSeated.x+.75*s):o.x;
         const tz=nearSeated?clamp(o.z,nearSeated.z-.75*s,nearSeated.z+.75*s):o.z;
-        const th=clamp(o.y-floorY,.68*s,.78*s);
+        const th=clamp(o.y>floorY+.40*s?o.y-floorY:.74*s,.68*s,.78*s);
         infT={id:tid,class:'desk',name:'Bàn ước lượng',score:.5,inferredTable:true,semanticSource:true,
           x:tx,y:floorY,z:tz,w:.92*s,d:.58*s,h:th,yaw:nearSeated?(nearSeated.yaw||0):0,
           bbox:o.bbox,depth:Math.max(.2,-tz),depthMethod:'Bàn suy ra để đỡ vật thể (không để vật lơ lửng)',

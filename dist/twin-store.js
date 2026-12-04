@@ -9,10 +9,14 @@ const round=(v,d=3)=>{const m=10**d;return Number.isFinite(v)?Math.round(v*m)/m:
 class ContactAnchor{
   constructor(){this.anchors=new Map();}
   clear(){this.anchors.clear();}
-  stabilize(items,now,enabled=true){
+  stabilize(items,now,enabled=true,roomBounds=null){
     if(!enabled)return items;
     const seen=new Set();
     const byId=new Map(items.map(o=>[o.id,o]));
+    const clampXZ=(x,z)=>roomBounds?[
+      clamp(x,roomBounds.leftX+.24,roomBounds.rightX-.24),
+      clamp(z,roomBounds.backZ+.24,roomBounds.frontZ-.24)
+    ]:[x,z];
     for(const o of items){
       if(o.class!=='person')continue;
       seen.add(o.id);
@@ -35,8 +39,9 @@ class ContactAnchor{
         const targetX=clamp(o.x,seat.x-seat.w*.32,seat.x+seat.w*.32);
         const targetZ=clamp(o.z,seat.z-seat.d*.32,seat.z+seat.d*.32);
         const dRaw=Math.hypot(targetX-st.x,targetZ-st.z);
-        const nx=veryQuiet&&dRaw<.005?st.x:(st.x*(1-alpha)+targetX*alpha);
-        const nz=veryQuiet&&dRaw<.005?st.z:(st.z*(1-alpha)+targetZ*alpha);
+        let nx=veryQuiet&&dRaw<.005?st.x:(st.x*(1-alpha)+targetX*alpha);
+        let nz=veryQuiet&&dRaw<.005?st.z:(st.z*(1-alpha)+targetZ*alpha);
+        [nx,nz]=clampXZ(nx,nz);
         const dx=nx-o.x,dz=nz-o.z;
         o.x=nx;o.z=nz;
         shiftPersonWorld(o,dx,0,dz);
@@ -49,8 +54,9 @@ class ContactAnchor{
       const jumpXZ=Math.hypot(o.x-st.x,o.z-st.z);
       if(quiet&&jumpXZ<.42&&dt<.6){
         const ax=veryQuiet?.12:.24,az=veryQuiet?.07:.14;
-        const nx=veryQuiet&&Math.abs(o.x-st.x)<.004?st.x:(st.x*(1-ax)+o.x*ax);
-        const nz=veryQuiet&&Math.abs(o.z-st.z)<.004?st.z:(st.z*(1-az)+o.z*az);
+        let nx=veryQuiet&&Math.abs(o.x-st.x)<.004?st.x:(st.x*(1-ax)+o.x*ax);
+        let nz=veryQuiet&&Math.abs(o.z-st.z)<.004?st.z:(st.z*(1-az)+o.z*az);
+        [nx,nz]=clampXZ(nx,nz);
         const dx=nx-o.x,dz=nz-o.z;
         o.x=nx;o.z=nz;
         shiftPersonWorld(o,dx,0,dz);
@@ -58,8 +64,9 @@ class ContactAnchor{
         st.x=nx;st.y=o.y;st.z=nz;st.footLock=true;
       }else{
         const a=jumpXZ>.75?1:.62;
-        const nx=st.x*(1-a)+o.x*a;
-        const nz=st.z*(1-a)+o.z*a;
+        let nx=st.x*(1-a)+o.x*a;
+        let nz=st.z*(1-a)+o.z*a;
+        [nx,nz]=clampXZ(nx,nz);
         shiftPersonWorld(o,nx-o.x,0,nz-o.z);
         st.prevJoints=null;
         o.x=nx;o.z=nz;
@@ -314,6 +321,242 @@ class MetrologicalProfiler{
   }
 }
 
+// Multi-frame Temporal Clean-Plate Accumulator: progressively recovers clean room walls & floor
+// behind moving people so planar room projection has zero person holes or ghost duplicates.
+class TemporalCleanPlate{
+  constructor(maxW=320,maxH=180){
+    this.maxW=maxW;this.maxH=maxH;
+    this.reset();
+  }
+  reset(){
+    this.width=0;this.height=0;
+    this.rgb=null;this.weights=null;this.fallback=null;
+    this.frames=0;this.coverage=0;
+  }
+  ensureSize(srcW,srcH){
+    const scale=Math.min(1,this.maxW/Math.max(1,srcW),this.maxH/Math.max(1,srcH));
+    const w=Math.max(16,Math.round(srcW*scale)),h=Math.max(12,Math.round(srcH*scale));
+    if(this.width===w&&this.height===h&&this.rgb)return;
+    this.width=w;this.height=h;
+    this.rgb=new Float32Array(w*h*3);
+    this.weights=new Float32Array(w*h);
+    this.fallback=new Uint8ClampedArray(w*h*3);
+    this.frames=0;this.coverage=0;
+  }
+  update(rgba,srcW,srcH,personBoxes=[]){
+    if(!rgba||!srcW||!srcH)return 0;
+    this.ensureSize(srcW,srcH);
+    const W=this.width,H=this.height;
+    const padX=srcW*.045,padY=srcH*.045;
+    let cleanCells=0;
+    for(let gy=0;gy<H;gy++){
+      const py=((gy+.5)/H)*srcH;
+      const iy=clamp(Math.floor(py),0,srcH-1);
+      for(let gx=0;gx<W;gx++){
+        const px=((gx+.5)/W)*srcW;
+        const ix=clamp(Math.floor(px),0,srcW-1);
+        const srcOff=(iy*srcW+ix)*4;
+        const r=rgba[srcOff],g=rgba[srcOff+1],b=rgba[srcOff+2];
+        const i=gy*W+gx,o3=i*3;
+        const insidePerson=personBoxes.some(box=>box&&px>=box[0]-padX&&px<=box[0]+box[2]+padX&&py>=box[1]-padY&&py<=box[1]+box[3]+padY);
+        if(!insidePerson){
+          const wt=this.weights[i];
+          if(wt<=0){
+            this.rgb[o3]=r;this.rgb[o3+1]=g;this.rgb[o3+2]=b;
+            this.weights[i]=1;
+          }else{
+            const a=wt<4?.38:.10;
+            this.rgb[o3]+=(r-this.rgb[o3])*a;
+            this.rgb[o3+1]+=(g-this.rgb[o3+1])*a;
+            this.rgb[o3+2]+=(b-this.rgb[o3+2])*a;
+            this.weights[i]=Math.min(32,wt+1);
+          }
+          cleanCells++;
+        }else if(this.weights[i]>0){
+          cleanCells++;
+        }else{
+          this.fallback[o3]=r;this.fallback[o3+1]=g;this.fallback[o3+2]=b;
+        }
+      }
+    }
+    this.frames++;
+    this.coverage=cleanCells/(W*H);
+    return this.coverage;
+  }
+  toRGBA(){
+    if(!this.width||!this.height||!this.rgb)return null;
+    const W=this.width,H=this.height,data=new Uint8ClampedArray(W*H*4);
+    for(let gy=0;gy<H;gy++){
+      for(let gx=0;gx<W;gx++){
+        const i=gy*W+gx,o3=i*3,o4=i*4;
+        if(this.weights[i]>0){
+          data[o4]=Math.round(this.rgb[o3]);
+          data[o4+1]=Math.round(this.rgb[o3+1]);
+          data[o4+2]=Math.round(this.rgb[o3+2]);
+          data[o4+3]=255;
+        }else{
+          // Fill still-occluded pixels from nearest 4-directional observed clean background pixel
+          let sr=0,sg=0,sb=0,sw=0;
+          for(const [dx,dy] of [[-1,0],[1,0],[0,-1],[0,1]]){
+            let sx=gx+dx,sy=gy+dy,st=1;
+            while(sx>=0&&sy>=0&&sx<W&&sy<H&&st<Math.max(W,H)){
+              const si=sy*W+sx;
+              if(this.weights[si]>0){
+                const w=1/st;
+                sr+=this.rgb[si*3]*w;sg+=this.rgb[si*3+1]*w;sb+=this.rgb[si*3+2]*w;sw+=w;
+                break;
+              }
+              sx+=dx;sy+=dy;st++;
+            }
+          }
+          if(sw>0){
+            data[o4]=Math.round(sr/sw);data[o4+1]=Math.round(sg/sw);data[o4+2]=Math.round(sb/sw);data[o4+3]=255;
+          }else{
+            data[o4]=this.fallback[o3];data[o4+1]=this.fallback[o3+1];data[o4+2]=this.fallback[o3+2];data[o4+3]=255;
+          }
+        }
+      }
+    }
+    return {width:W,height:H,data,coverage:this.coverage,frames:this.frames};
+  }
+  renderToCanvas(canvas){
+    const img=this.toRGBA();
+    if(!img||!canvas)return false;
+    if(canvas.width!==img.width||canvas.height!==img.height){canvas.width=img.width;canvas.height=img.height;}
+    const ctx=canvas.getContext('2d');
+    const idata=ctx.createImageData(img.width,img.height);
+    idata.data.set(img.data);
+    ctx.putImageData(idata,0,0);
+    return true;
+  }
+}
+
+// Persistent Multi-Frame 3D Static Object Map: accumulates and fuses furniture & wall fixtures
+// across video frames so desks, chairs, monitors, and clocks stay solid in 3D without flickering.
+const STATIC_FURNITURE_CLASSES=new Set([
+  'chair','bench','couch','dining table','desk','bed','cabinet','shelf','bookcase',
+  'tv','laptop','keyboard','mouse','potted plant','windowpane','door','screen','painting',
+  'clock','refrigerator','lamp','vase','box','partition'
+]);
+function staticObjGroup(cls){
+  if(cls==='dining table'||cls==='desk')return 'table';
+  return cls;
+}
+function staticMergeRadius(grp){
+  if(grp==='table'||grp==='couch'||grp==='bed'||grp==='windowpane'||grp==='door'||grp==='screen'||grp==='painting')return .92;
+  if(grp==='cabinet'||grp==='shelf'||grp==='bookcase'||grp==='partition')return .82;
+  if(grp==='laptop'||grp==='keyboard'||grp==='mouse'||grp==='vase'||grp==='clock')return .48;
+  return .62;
+}
+function blendAngle(a,b,alpha){
+  let d=b-a;
+  while(d>Math.PI)d-=Math.PI*2;
+  while(d<-Math.PI)d+=Math.PI*2;
+  return a+d*alpha;
+}
+
+class StaticObjectMap{
+  constructor(opts={}){
+    this.maxObjects=opts.maxObjects||42;
+    this.ttlMs=opts.ttlMs||35000;
+    this.clear();
+  }
+  clear(){
+    this.entries=[];
+    this.nextId=1;
+  }
+  ingest(items,nowMs=Date.now()){
+    for(const o of items||[]){
+      if(!o||o.class==='person'||o.semanticSource||o.inferredSeat||o.inferredTable||o.unknownObject||o.stale||o.persisted)continue;
+      if(!STATIC_FURNITURE_CLASSES.has(o.class))continue;
+      if(!Number.isFinite(o.x)||!Number.isFinite(o.y)||!Number.isFinite(o.z))continue;
+      const grp=staticObjGroup(o.class);
+      const rad=staticMergeRadius(grp);
+      let best=null,bestD=rad;
+      for(const e of this.entries){
+        if(e.group!==grp)continue;
+        const d=Math.hypot(e.x-o.x,e.z-o.z);
+        if(d<bestD){bestD=d;best=e;}
+      }
+      if(best){
+        const a=best.hits<4?.30:.10;
+        best.x+=(o.x-best.x)*a;
+        best.y+=(o.y-best.y)*a;
+        best.z+=(o.z-best.z)*a;
+        best.w+=(o.w-best.w)*a;
+        best.h+=(o.h-best.h)*a;
+        best.d+=(o.d-best.d)*a;
+        best.depth=Math.max(.2,-best.z);
+        if(Number.isFinite(o.yaw))best.yaw=blendAngle(best.yaw||0,o.yaw,a);
+        if(o.sampledColor&&best.sampledColor){
+          best.sampledColor=best.sampledColor.map((v,k)=>v*(1-a)+o.sampledColor[k]*a);
+          best.sampledHex=o.sampledHex||best.sampledHex;
+        }else if(o.sampledColor){
+          best.sampledColor=[...o.sampledColor];
+          best.sampledHex=o.sampledHex||null;
+        }
+        if(!o.semanticSource){best.semanticSource=false;best.score=Math.max(best.score,o.score||.6);}
+        if(o.bbox)best.bbox=[...o.bbox];
+        if(o.wallSide)best.wallSide=o.wallSide;
+        if(o.supportedBy)best.supportedBy=o.supportedBy;
+        if(o.placement)best.placement=o.placement;
+        best.hits++;
+        best.lastSeen=nowMs;
+      }else if(this.entries.length<this.maxObjects){
+        this.entries.push({
+          id:'M'+(this.nextId++),
+          class:o.class,
+          group:grp,
+          name:o.name||o.class,
+          score:o.score||.55,
+          semanticSource:Boolean(o.semanticSource),
+          x:o.x,y:o.y,z:o.z,w:o.w,h:o.h,d:o.d,
+          yaw:o.yaw||0,
+          depth:Math.max(.2,-o.z),
+          bbox:o.bbox?[...o.bbox]:[0,0,20,20],
+          sampledColor:o.sampledColor?[...o.sampledColor]:null,
+          sampledHex:o.sampledHex||null,
+          wallSide:o.wallSide||null,
+          supportedBy:o.supportedBy||null,
+          placement:o.placement||'đặt trên sàn',
+          depthMethod:'Bản đồ nội thất 3D tích lũy đa khung hình',
+          hits:o.semanticSource?2:1,
+          firstSeen:nowMs,
+          lastSeen:nowMs
+        });
+      }
+    }
+    this.entries=this.entries.filter(e=>{
+      const age=nowMs-e.lastSeen;
+      if(e.hits<2)return age<5500;
+      return age<this.ttlMs;
+    });
+  }
+  getPersistedMissing(currentItems,nowMs=Date.now()){
+    const curObjs=(currentItems||[]).filter(o=>o&&o.class!=='person'&&!o.inferredSeat&&!o.inferredTable&&!o.unknownObject);
+    const out=[];
+    for(const e of this.entries){
+      if(e.hits<2&&!e.semanticSource)continue;
+      if(nowMs-e.lastSeen>this.ttlMs)continue;
+      const rad=staticMergeRadius(e.group)*.95;
+      const covered=curObjs.some(o=>staticObjGroup(o.class)===e.group&&Math.hypot(o.x-e.x,o.z-e.z)<rad);
+      if(covered)continue;
+      out.push({
+        id:e.id,class:e.class,name:e.name,score:e.score,
+        semanticSource:e.semanticSource,
+        x:e.x,y:e.y,z:e.z,w:e.w,h:e.h,d:e.d,yaw:e.yaw,depth:e.depth,
+        bbox:[...e.bbox],
+        sampledColor:e.sampledColor?[...e.sampledColor]:null,
+        sampledHex:e.sampledHex,
+        wallSide:e.wallSide,supportedBy:e.supportedBy,placement:e.placement,
+        depthMethod:e.depthMethod,
+        persisted:true,approximate:true,stale:false
+      });
+    }
+    return out;
+  }
+}
+
 // Eclipse Ditto / OpenTwins Compatible Digital Twin State Store + Event Stream + 20s Time-Machine Buffer.
 class TwinStateStore{
   constructor(opts={}){
@@ -323,6 +566,8 @@ class TwinStateStore{
     this.contact=new ContactAnchor();
     this.drift=new CameraDriftDetector();
     this.profiler=new MetrologicalProfiler();
+    this.cleanPlate=new TemporalCleanPlate();
+    this.staticMap=new StaticObjectMap();
     this.reset();
   }
   reset(){
@@ -338,6 +583,8 @@ class TwinStateStore{
     this.contact.clear();
     this.drift.reset();
     this.profiler.clear();
+    this.cleanPlate.reset();
+    this.staticMap.clear();
     this.latestItems=[];
     this.latestGraph={nodes:[],edges:[]};
   }
@@ -671,6 +918,6 @@ function cloneReplayItem(o){
   };
 }
 
-root.TwinEngine={ContactAnchor,CameraDriftDetector,MetrologicalProfiler,TwinStateStore};
+root.TwinEngine={ContactAnchor,CameraDriftDetector,MetrologicalProfiler,TemporalCleanPlate,StaticObjectMap,TwinStateStore};
 if(typeof module!=='undefined')module.exports=root.TwinEngine;
 })(typeof self!=='undefined'?self:globalThis);

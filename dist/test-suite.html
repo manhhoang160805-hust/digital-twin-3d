@@ -2,7 +2,7 @@
 <html lang="vi">
 <head>
   <meta charset="utf-8">
-  <title>Spatial Lab V26 — Automated Verification Suite</title>
+  <title>Spatial Lab V27 — Automated Verification Suite</title>
   <style>
     body{background:#0d1117;color:#e6edf3;font:13px/1.6 ui-monospace,Consolas,monospace;padding:24px;max-width:1080px;margin:auto}
     h1{font-size:20px;color:#c9f77a;margin:0 0 8px}
@@ -14,12 +14,12 @@
   </style>
 </head>
 <body>
-  <h1>Spatial Lab V26 — Regression & Deep Perception Test Suite</h1>
+  <h1>Spatial Lab V27 — Regression & Deep Perception Test Suite</h1>
   <div id="summary" class="summary">Running tests…</div>
   <div id="results"></div>
-  <script src="cv-core.js?v=26"></script>
-  <script src="reconstruction.js?v=26"></script>
-  <script src="twin-store.js?v=26"></script>
+  <script src="cv-core.js?v=27"></script>
+  <script src="reconstruction.js?v=27"></script>
+  <script src="twin-store.js?v=27"></script>
   <script>
     const C = window.CVCore, R = window.Reconstruction, TWIN = window.TwinEngine;
     const results = [];
@@ -1640,6 +1640,110 @@
       assert(cloud.roomShell.bounds.leftX <= -2.2, `Oblique left wall should keep observed leftX <= -2.2, got ${cloud.roomShell.bounds.leftX.toFixed(2)}`);
       const unknown = R.extractUnknownDepthObjects(cloud, sem, [], cloud.roomShell, cfg);
       assert.equal(unknown.length, 0, `Slanted WALL_ENVELOPE must never spawn giant unknown_obj cubes, got ${unknown.length}`);
+    });
+
+    test('V27-01: sceneGeometry normalizes sunken (-2.1m) and elevated (+0.75m) floors strictly to floorY = 0 with exact camOriginY', () => {
+      for (const rawFlY of [-2.1, 0.75]) {
+        const W = 24, H = 18, count = W * H;
+        const positions = new Float32Array(count * 3), colors = new Float32Array(count * 3).fill(0.5), uvs = new Float32Array(count * 2), depths = new Float32Array(count), map = new Uint16Array(count), indices = [];
+        for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+          const i = y * W + x, u = x / (W - 1), v = y / (H - 1);
+          uvs[i * 2] = u; uvs[i * 2 + 1] = v;
+          const isFl = y >= 12;
+          const px = (u - 0.5) * 4.0;
+          const py = isFl ? rawFlY : rawFlY + (1 - y / 12) * 2.6;
+          const pz = isFl ? -1.5 - (17 - y) * 0.4 : -4.2;
+          positions.set([px, py, pz], i * 3);
+          depths[i] = Math.max(0.4, -pz);
+          map[i] = isFl ? 1 : 0;
+          if (x < W - 1 && y < H - 1) indices.push(i, i + 1, i + W, i + 1, i + W + 1, i + W);
+        }
+        const cloud = { count, width: W, height: H, positions, colors, uvs, depths, indices: Uint32Array.from(indices) };
+        R.sceneGeometry(cloud, { width: W, height: H, map, labels: ['wall', 'floor'] }, null, { ...cfg, completeRoom: true });
+        assert(Math.abs(cloud.roomShell.bounds.floorY) < 0.02, `Expected canonical floorY=0 for raw=${rawFlY}, got ${cloud.roomShell.bounds.floorY.toFixed(3)}`);
+        assert(cloud.roomShell.camOriginY >= 0.40 && cloud.roomShell.camOriginY <= 4.2, `Expected valid camOriginY, got ${cloud.roomShell.camOriginY}`);
+        assert(Math.abs(cloud.roomShell.camOriginY - (cfg.cameraHeight - rawFlY)) < 0.05, `camOriginY must shift identically to floorY`);
+      }
+    });
+
+    test('V27-02: TemporalCleanPlate recovers clean wall behind a moving foreground person across 2 frames', () => {
+      const cp = new TWIN.TemporalCleanPlate(64, 48);
+      const W = 64, H = 48;
+      const makeFrame = (px0, px1) => {
+        const buf = new Uint8ClampedArray(W * H * 4);
+        for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+          const o = (y * W + x) * 4;
+          const inP = x >= px0 && x <= px1 && y >= 10 && y <= 40;
+          buf[o] = inP ? 240 : 60; buf[o + 1] = inP ? 30 : 140; buf[o + 2] = inP ? 30 : 210; buf[o + 3] = 255;
+        }
+        return buf;
+      };
+      const cov1 = cp.update(makeFrame(10, 26), W, H, [[10, 10, 16, 30]]);
+      const cov2 = cp.update(makeFrame(38, 54), W, H, [[38, 10, 16, 30]]);
+      assert(cov1 < 0.90 && cov2 > 0.99, `Expected coverage to rise to 100% as person moves, got ${(cov1 * 100).toFixed(1)}% -> ${(cov2 * 100).toFixed(1)}%`);
+      const out = cp.toRGBA();
+      // Check center of frame-1 person (x=18, y=24) now has clean blue wall (60,140,210), NOT red shirt (240,30,30)!
+      const o = (24 * out.width + 18) * 4;
+      assert(out.data[o] < 90 && out.data[o + 2] > 180, `Clean plate failed to erase moving person: rgb=(${out.data[o]},${out.data[o+1]},${out.data[o+2]})`);
+    });
+
+    test('V27-03: StaticObjectMap persists confirmed multi-frame furniture when temporarily occluded & filters 1-frame noise', () => {
+      const sm = new TWIN.StaticObjectMap({ ttlMs: 20000 });
+      const deskA = { id: 'O1', class: 'desk', name: 'Bàn', x: 0.4, y: 0, z: -3.2, w: 1.2, h: 0.75, d: 0.65, yaw: 0, bbox: [240, 220, 160, 100], score: 0.8 };
+      const noiseCup = { id: 'O9', class: 'chair', name: 'Ghế', x: -1.5, y: 0, z: -2.0, w: 0.5, h: 0.85, d: 0.5, yaw: 0, bbox: [80, 200, 60, 80], score: 0.5 };
+      sm.ingest([deskA, noiseCup], 1000);
+      sm.ingest([{ ...deskA, x: 0.45, z: -3.18 }], 1600); // desk confirmed (2 hits), noiseCup only 1 hit
+      sm.ingest([], 8000); // both temporarily occluded; noiseCup (>5.5s, 1 hit) expires, desk persists!
+      const persisted = sm.getPersistedMissing([], 8200);
+      assert.equal(persisted.length, 1, `Expected 1 confirmed persisted desk, got ${persisted.length}`);
+      assert.equal(persisted[0].class, 'desk');
+      assert(Math.abs(persisted[0].x - 0.415) < 0.08, 'Persisted desk should fuse 3D coordinates cleanly');
+    });
+
+    test('V27-04: placeInRoom keeps laptop/monitor on inferred desk (never bare floor) & mounts right-side clock to rightWall', () => {
+      const room = { bounds: { floorY: 0, ceilY: 3.0, leftX: -1.4, rightX: 2.7, backZ: -6.8, frontZ: -0.15 }, confirmed: { floor: true } };
+      const lap = { id: 'O1', class: 'laptop', name: 'Laptop', bbox: [300, 240, 80, 60], x: 0.1, y: 0.02, z: -4.2, w: 0.42, h: 0.26, d: 0.30, depth: 4.2 };
+      const mon = { id: 'O9', class: 'tv', name: 'Màn hình', bbox: [360, 210, 90, 70], x: 0.35, y: 0.05, z: -4.8, w: 0.48, h: 0.34, d: 0.08, depth: 4.8 };
+      const clk = { id: 'S1', class: 'clock', name: 'Đồng hồ', semanticSource: true, bbox: [510, 90, 56, 56], x: 0.9, y: 2.1, z: -3.2, w: 0.28, h: 0.28, d: 0.06, depth: 3.2 };
+      const out = R.placeInRoom([lap, mon, clk], cfg, room);
+      const outLap = out.find(x => x.id === 'O1');
+      const outMon = out.find(x => x.id === 'O9');
+      const outClk = out.find(x => x.id === 'S1');
+      assert(outLap.y >= 0.65 && outLap.supportedBy, `Laptop must sit on desk (y>=0.65), got y=${outLap.y.toFixed(2)}`);
+      assert(outMon.y >= 0.65 && outMon.supportedBy, `Desktop monitor must sit on desk (y>=0.65), got y=${outMon.y.toFixed(2)}`);
+      assert.equal(outClk.wallSide, 'rightWall', `Right-side image clock (u=0.84) must mount on rightWall, got ${outClk.wallSide}`);
+    });
+
+    test('V27-05: humanMesh clamps ballooning torsoScale <=1.12 and synthesizes natural seated legs when desk hides knees', () => {
+      const pts = Array.from({ length: 17 }, () => ({ score: 0.05, inFrame: false, world: [0, 0, -3] }));
+      for (const [i, w] of Object.entries({
+        0: [0, 1.32, -3.0], 5: [-0.20, 1.08, -3.0], 6: [0.20, 1.08, -3.0],
+        11: [-0.12, 0.58, -3.0], 12: [0.12, 0.58, -3.0]
+      })) pts[i] = { score: 0.92, inFrame: true, world: w };
+      const p = {
+        id: 'P1', class: 'person', points: pts, keypoints: pts, yaw: 0,
+        bodyShape: { torsoScale: 1.85 },
+        posture: { support: 'sitting', style: { seat: 'chair', legs: 'chân khuất' }, label: 'Ngồi · chân khuất' }
+      };
+      const mesh = R.humanMesh(p, { ...cfg, floorY: 0 });
+      assert(mesh && mesh.vertices > 200, 'Expected synthesized seated human mesh');
+      let minX = Infinity, maxX = -Infinity, minY = Infinity;
+      for (let i = 0; i < mesh.positions.length; i += 3) {
+        minX = Math.min(minX, mesh.positions[i]);
+        maxX = Math.max(maxX, mesh.positions[i]);
+        minY = Math.min(minY, mesh.positions[i + 1]);
+      }
+      assert(maxX - minX < 0.62, `Torso width must stay anatomical (<0.62m), got ${(maxX - minX).toFixed(2)}m`);
+      assert(minY < 0.14, `Synthesized seated legs/shoes must reach floor (<0.14m), got minY=${minY.toFixed(2)}m`);
+    });
+
+    test('V27-06: placeInRoom deduplicates overlapping 3D proxy/box people at identical XZ coordinates', () => {
+      const room = { bounds: { floorY: 0, ceilY: 2.9, leftX: -3.5, rightX: 2.0, backZ: -6.5, frontZ: -0.15 }, confirmed: { floor: true } };
+      const p1 = R.proxySkeleton({ id: 'O201', class: 'person', score: 0.72, bbox: [80, 150, 70, 160], x: -2.2, y: 0, z: -5.2, w: 0.6, h: 1.6, d: 0.35, depth: 5.2 }, cfg, false);
+      const p2 = R.proxySkeleton({ id: 'O214', class: 'person', score: 0.64, bbox: [84, 154, 68, 156], x: -2.18, y: 0, z: -5.18, w: 0.6, h: 1.6, d: 0.35, depth: 5.18 }, cfg, false);
+      const out = R.placeInRoom([p1, p2], cfg, room);
+      const peopleOut = out.filter(x => x.class === 'person');
+      assert.equal(peopleOut.length, 1, `Duplicate proxy people at identical XZ must merge into 1, got ${peopleOut.length}`);
     });
 
     // Render report
