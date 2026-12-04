@@ -914,9 +914,10 @@ function lift(track,cfg,groundOffset=0,field=null){
       }
     }else{
       const sampledObj=sampleObjectDepth(field,track,cfg);
-      if(sampledObj!=null&&sampledObj>=estimate.depth*.55&&sampledObj<=estimate.depth*1.45){
+      const maxRoomZ=Math.max(7.5,Math.abs(cfg.roomShell?.bounds?.backZ||5)+.9);
+      if(sampledObj!=null&&sampledObj>=.45&&sampledObj<=maxRoomZ){
         depth=sampledObj;
-        method='Depth Anything V2 · đã kiểm chứng tỉ lệ';
+        method='Depth Anything V2 · đo sâu từ ảnh';
       }
     }
   }else{

@@ -951,7 +951,7 @@ function buildOcclusionAndRoom(cloud,occludedPerson,planes,cfg,droppedGap=null){
       if(Number.isFinite(xEst)&&xEst>.3&&xEst<10){rightX=xEst;confirmed.rightWall=true;}
     }
   }
-  ceilY=Math.max(ceilY,floorY+2.2);
+  ceilY=clamp(Math.max(ceilY,floorY+2.2),floorY+2.2,floorY+3.45);
   if(rightX-leftX<2.0){const mid=(leftX+rightX)/2;leftX=mid-1.1;rightX=mid+1.1;}
 
   // 2. Reconstruct continuous background surface behind foreground people & torn cracks (Occlusion Inpainting)
@@ -1212,12 +1212,13 @@ function buildOcclusionAndRoom(cloud,occludedPerson,planes,cfg,droppedGap=null){
     shellIdx.push(base,base+1,base+2,base,base+2,base+3);
     facesMeta.push({name,normal,center:mul(add(add(p0,p1),add(p2,p3)),.25),pts:[p0,p1,p2,p3],rgb,confirmed:isConfirmed});
   }
-  // Winding is strictly CCW when viewed from INSIDE the room (normals point inward):
-  addQuad([L,B,F],[R,B,F],[R,B,K],[L,B,K],[0,1,0],floorRgb,confirmed.floor,'floor');
-  addQuad([L,B,K],[R,B,K],[R,T,K],[L,T,K],[0,0,1],wallFallback,confirmed.backWall,'backWall');
-  addQuad([L,B,F],[L,B,K],[L,T,K],[L,T,F],[1,0,0],leftRgb,confirmed.leftWall,'leftWall');
-  addQuad([R,B,K],[R,B,F],[R,T,F],[R,T,K],[-1,0,0],rightRgb,confirmed.rightWall,'rightWall');
-  addQuad([L,T,F],[L,T,K],[R,T,K],[R,T,F],[0,-1,0],ceilRgb,confirmed.ceiling,'ceiling');
+  // Expand visual shell quads slightly outside room bounds so they frame the space cleanly without z-fighting over HD walls.
+  const sp=.08,Ls=L-sp,Rs=R+sp,Bs=B-.02,Ts=T+sp,Ks=K-sp;
+  addQuad([Ls,Bs,F],[Rs,Bs,F],[Rs,Bs,Ks],[Ls,Bs,Ks],[0,1,0],floorRgb,confirmed.floor,'floor');
+  addQuad([Ls,Bs,Ks],[Rs,Bs,Ks],[Rs,Ts,Ks],[Ls,Ts,Ks],[0,0,1],wallFallback,confirmed.backWall,'backWall');
+  addQuad([Ls,Bs,F],[Ls,Bs,Ks],[Ls,Ts,Ks],[Ls,Ts,F],[1,0,0],leftRgb,confirmed.leftWall,'leftWall');
+  addQuad([Rs,Bs,Ks],[Rs,Bs,F],[Rs,Ts,F],[Rs,Ts,Ks],[-1,0,0],rightRgb,confirmed.rightWall,'rightWall');
+  addQuad([Ls,Ts,F],[Ls,Ts,Ks],[Rs,Ts,Ks],[Rs,Ts,F],[0,-1,0],ceilRgb,confirmed.ceiling,'ceiling');
 
   const corners=[
     [L,B,F],[R,B,F],[R,B,K],[L,B,K],
@@ -1404,19 +1405,19 @@ function sceneGeometry(cloud,semantic,bodyMask,cfg){
       else if(FLOOR_ENVELOPE.has(lbl))floorPts.push(i);
       else if(lbl==='ceiling')ceilPts.push(i);
     }
-    // 1. Estimate global camera pitch tilt from floor (or dominant wall) and level the cloud into gravity-aligned coordinates.
+    // 1. Estimate global camera pitch tilt only on high-consensus structural planes so noisy video frames don't tilt people horizontally.
     let pitchEst=0;
-    if(floorPts.length>=55){
+    if(floorPts.length>=90){
       const rawFl=fitPlaneRansac(cloud,floorPts,.44,.062);
-      if(rawFl){
+      if(rawFl&&rawFl.ratio>=.62){
         const fn=rawFl.normal[1]<0?mul(rawFl.normal,-1):rawFl.normal;
-        if(fn[1]>.48)pitchEst=clamp(Math.atan2(fn[2],fn[1]),-.68,.68);
+        if(fn[1]>.55)pitchEst=clamp(Math.atan2(fn[2],fn[1]),-.42,.42);
       }
-    }else if(wallPts.length>=60){
+    }else if(wallPts.length>=100){
       const rawW=fitPlaneRansac(cloud,wallPts,.40,.056);
-      if(rawW){
+      if(rawW&&rawW.ratio>=.62){
         const wn=rawW.normal[2]<0?mul(rawW.normal,-1):rawW.normal;
-        if(wn[2]>.65)pitchEst=clamp(Math.atan2(-wn[1],wn[2]),-.42,.42);
+        if(wn[2]>.72)pitchEst=clamp(Math.atan2(-wn[1],wn[2]),-.32,.32);
       }
     }
     if(Math.abs(pitchEst)>.05)rectifyCloudPitch(cloud,pitchEst,cfg);
@@ -1968,7 +1969,8 @@ function placeInRoom(items,cfg,room){
 
     if(sup!=='sitting'&&sup!=='lying'){
       const isUpperBodyOnly=!ankles.length&&(!knees.length||Boolean(p.viewpoint&&/Cận cảnh|Bán thân/.test(p.viewpoint.framing)))&&[5,6,0].some(good);
-      if(sup==='unknown'&&isUpperBodyOnly){
+      const isNearCamera=Math.abs(p.z)<2.15*s||Boolean(p.viewpoint&&/Cận cảnh/.test(p.viewpoint.framing));
+      if(sup==='unknown'&&isUpperBodyOnly&&isNearCamera){
         let minVisY=Infinity,maxVisY=-Infinity;
         for(const q of k){
           if(!q||q.score<.42||!q.world?.every(Number.isFinite))continue;
@@ -1986,6 +1988,17 @@ function placeInRoom(items,cfg,room){
           moveItem(p,[0,ceilLimit-maxVisY,0]);
         }
         p.placement='bán thân trước camera';
+      }else if(sup==='unknown'&&isUpperBodyOnly){
+        const shPts=[5,6].filter(good).map(i=>k[i].world[1]);
+        const visYs=k.filter(q=>q&&q.score>=.42&&q.world?.every(Number.isFinite)).map(q=>q.world[1]);
+        const maxVisY=visYs.length?Math.max(...visYs):NaN;
+        const shY=shPts.length?(shPts.reduce((a,b)=>a+b,0)/shPts.length):(Number.isFinite(maxVisY)?maxVisY-.22*s:NaN);
+        if(Number.isFinite(shY)){
+          const minShY=floorY+.96*s,maxShY=floorY+1.38*s;
+          if(shY>maxShY)moveItem(p,[0,maxShY-shY,0]);
+          else if(shY<minShY)moveItem(p,[0,minShY-shY,0]);
+        }
+        p.placement='ngồi/đứng sau bàn · chân khuất';
       }else{
         if(ankles.length){
           const a=ankles.map(i=>k[i].world).sort((u,v)=>u[1]-v[1])[0];
@@ -2294,10 +2307,12 @@ function placeInRoom(items,cfg,room){
       o.supportedBy=bestTable.id;
       o.placement=`trên ${bestTable.name||bestTable.class} ${bestTable.id}`;
     }else if(o.y>floorY+.14&&o.class!=='pillow'){
-      // Never allow laptop/cup/book/tv to float in mid-air: reuse or infer a floor-grounded support desk!
+      // Never allow laptop/cup/book to float in mid-air: reuse or infer a floor-grounded support desk,
+      // but NEVER spawn foreground-blocking phantom tables or support high wall-mounted monitors!
       let infT=inferredTables.find(t=>Math.hypot(t.x-o.x,t.z-o.z)<.85*s);
       const nearSeated=persons.find(p=>p.posture?.support==='sitting'&&Math.hypot(p.x-o.x,p.z-o.z)<1.25*s);
-      if(!infT&&(['laptop','keyboard','mouse','tv','cup','book'].includes(o.class)||nearSeated)){
+      const blockFgTable=o.y>floorY+1.32*s||(Math.abs(o.z)<1.85*s&&!nearSeated)||(o.class==='tv'&&!nearSeated);
+      if(!infT&&!blockFgTable&&(['laptop','keyboard','mouse','tv','cup','book'].includes(o.class)||nearSeated)){
         const tid=o.id+'-T';
         const tx=nearSeated?clamp(o.x,nearSeated.x-.75*s,nearSeated.x+.75*s):o.x;
         const tz=nearSeated?clamp(o.z,nearSeated.z-.75*s,nearSeated.z+.75*s):o.z;

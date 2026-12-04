@@ -2,7 +2,7 @@
 <html lang="vi">
 <head>
   <meta charset="utf-8">
-  <title>Spatial Lab V25 — Automated Verification Suite</title>
+  <title>Spatial Lab V26 — Automated Verification Suite</title>
   <style>
     body{background:#0d1117;color:#e6edf3;font:13px/1.6 ui-monospace,Consolas,monospace;padding:24px;max-width:1080px;margin:auto}
     h1{font-size:20px;color:#c9f77a;margin:0 0 8px}
@@ -14,12 +14,12 @@
   </style>
 </head>
 <body>
-  <h1>Spatial Lab V25 — Regression & Deep Perception Test Suite</h1>
+  <h1>Spatial Lab V26 — Regression & Deep Perception Test Suite</h1>
   <div id="summary" class="summary">Running tests…</div>
   <div id="results"></div>
-  <script src="cv-core.js?v=25"></script>
-  <script src="reconstruction.js?v=25"></script>
-  <script src="twin-store.js?v=25"></script>
+  <script src="cv-core.js?v=26"></script>
+  <script src="reconstruction.js?v=26"></script>
+  <script src="twin-store.js?v=26"></script>
   <script>
     const C = window.CVCore, R = window.Reconstruction, TWIN = window.TwinEngine;
     const results = [];
@@ -1506,6 +1506,74 @@
       assert(yawEst != null, 'Expected non-null PCA yaw for anisotropic rotated desk');
       const errDeg = Math.abs(yawEst - yawTrue) * 180 / Math.PI;
       assert(errDeg < 12, `Expected PCA yaw near +35 deg, got ${(yawEst * 180 / Math.PI).toFixed(1)} deg (err=${errDeg.toFixed(1)})`);
+    });
+
+    test('V26-01: liveDynamic object lift trusts real 3.8m room depth instead of clamping to close-up bbox prior', () => {
+      const lap = { id: 'O1', class: 'laptop', bbox: [220, 140, 200, 130], rawBbox: [220, 140, 200, 130], score: 0.88 };
+      const field = { width: 16, height: 12, depths: new Float32Array(16 * 12).fill(3.8) };
+      const roomShell = { bounds: { floorY: 0, backZ: -5.5 }, camPitch: 0 };
+      const lifted = CVCore.lift(lap, { ...cfg, liveDynamic: true, roomShell }, 0, field);
+      assert(lifted.depth > 3.2 && lifted.depth < 4.4, `Expected laptop depth near 3.8m (not shrunk to 1.2m), got ${lifted.depth.toFixed(2)}`);
+    });
+
+    test('V26-02: placeInRoom skips foreground phantom tables & grounds distant occluded students', () => {
+      const room = { bounds: { floorY: 0, ceilY: 2.8, leftX: -2.8, rightX: 2.8, backZ: -6.0, frontZ: -0.1 }, confirmed: { floor: true } };
+      const fgTv = { id: 'O1', class: 'tv', name: 'Màn hình', bbox: [180, 160, 240, 160], x: 0, y: 0.75, z: -1.2, w: 0.9, h: 0.55, d: 0.15, depth: 1.2 };
+      const wallTv = { id: 'O2', class: 'tv', name: 'Màn hình', bbox: [240, 20, 160, 90], x: 0, y: 1.70, z: -4.2, w: 0.8, h: 0.5, d: 0.12, depth: 4.2 };
+      const pts = Array.from({ length: 17 }, () => ({ score: 0.05, inFrame: false, world: [0, 0, -5.0] }));
+      pts[0] = { score: 0.9, inFrame: true, world: [0.4, 2.08, -5.0] };
+      pts[5] = { score: 0.9, inFrame: true, world: [0.22, 1.85, -5.0] };
+      pts[6] = { score: 0.9, inFrame: true, world: [0.58, 1.85, -5.0] };
+      const distStudent = {
+        id: 'P8', class: 'person', bbox: [320, 140, 90, 120], points: pts,
+        x: 0.4, y: 1.85, z: -5.0, depth: 5.0,
+        posture: { support: 'unknown', label: 'Bán thân · vai-cổ thẳng' },
+        viewpoint: { framing: 'Bán thân trên' }
+      };
+      const out = R.placeInRoom([distStudent, fgTv, wallTv], cfg, room);
+      assert.equal(out.filter(x => x.inferredTable).length, 0, 'Should NOT spawn phantom foreground or wall-TV inferred tables');
+      const resP = out.find(x => x.id === 'P8');
+      assert.equal(resP.placement, 'ngồi/đứng sau bàn · chân khuất');
+      const shY = (resP.points[5].world[1] + resP.points[6].world[1]) / 2;
+      assert(shY >= 0.95 && shY <= 1.40, `Expected distant occluded student shoulder grounded in [0.95..1.40], got ${shY.toFixed(2)}`);
+    });
+
+    test('V26-03: sceneGeometry expands visual roomShell behind HD walls and caps ceiling height <=3.45m', () => {
+      const W = 24, H = 18, count = W * H;
+      const positions = new Float32Array(count * 3), colors = new Float32Array(count * 3).fill(0.6), uvs = new Float32Array(count * 2), depths = new Float32Array(count), map = new Uint16Array(count), indices = [];
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+        const i = y * W + x;
+        uvs[i * 2] = x / (W - 1); uvs[i * 2 + 1] = y / (H - 1);
+        const py = y < 2 ? 6.2 : 2.3 - (y / (H - 1)) * 2.3;
+        positions[i * 3] = (uvs[i * 2] - 0.5) * 4.2; positions[i * 3 + 1] = py; positions[i * 3 + 2] = -3.8;
+        depths[i] = 3.8; map[i] = y >= 13 ? 1 : 0; // 0=wall, 1=floor
+        if (x < W - 1 && y < H - 1) indices.push(i, i + 1, i + W, i + 1, i + W + 1, i + W);
+      }
+      const cloud = { count, width: W, height: H, positions, colors, uvs, depths, indices: Uint32Array.from(indices) };
+      R.sceneGeometry(cloud, { width: W, height: H, map, labels: ['wall', 'floor'] }, null, { ...cfg, completeRoom: true });
+      const b = cloud.roomShell.bounds, sp = cloud.roomShell.positions;
+      assert(b.height <= 3.50, `Expected capped room height <=3.50m, got ${b.height.toFixed(2)}`);
+      let minZ = Infinity, minX = Infinity, maxX = -Infinity;
+      for (let k = 0; k < sp.length; k += 3) { minX = Math.min(minX, sp[k]); maxX = Math.max(maxX, sp[k]); minZ = Math.min(minZ, sp[k + 2]); }
+      assert(minX <= b.leftX - 0.05 && maxX >= b.rightX + 0.05 && minZ <= b.backZ - 0.05, 'Visual roomShell must sit >=5cm behind HD depthMesh bounds');
+    });
+
+    test('V26-04: sceneGeometry rejects noisy low-inlier floor pitch so people never tilt sideways', () => {
+      const W = 24, H = 20, count = W * H;
+      const positions = new Float32Array(count * 3), colors = new Float32Array(count * 3).fill(0.5), uvs = new Float32Array(count * 2), depths = new Float32Array(count), map = new Uint16Array(count), indices = [];
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+        const i = y * W + x;
+        uvs[i * 2] = x / (W - 1); uvs[i * 2 + 1] = y / (H - 1);
+        const isFl = y >= 12;
+        const noisyY = isFl ? ((x + y) % 2 === 0 ? -0.9 : 1.1) : 1.4 - (y / H) * 1.4;
+        const noisyZ = isFl ? -2.5 + ((x * 7 + y * 13) % 5) * 0.7 : -3.8;
+        positions[i * 3] = (uvs[i * 2] - 0.5) * 4.0; positions[i * 3 + 1] = noisyY; positions[i * 3 + 2] = noisyZ;
+        depths[i] = Math.max(0.5, -noisyZ); map[i] = isFl ? 1 : 0;
+        if (x < W - 1 && y < H - 1) indices.push(i, i + 1, i + W, i + 1, i + W + 1, i + W);
+      }
+      const cloud = { count, width: W, height: H, positions, colors, uvs, depths, indices: Uint32Array.from(indices) };
+      R.sceneGeometry(cloud, { width: W, height: H, map, labels: ['wall', 'floor'] }, null, { ...cfg, completeRoom: true });
+      assert(Math.abs(cloud.camPitch || 0) < 0.05, `Expected noisy floor pitch rejected (~0 rad), got ${(cloud.camPitch || 0).toFixed(3)}`);
     });
 
     // Render report

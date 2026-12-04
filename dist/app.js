@@ -1,5 +1,5 @@
-import {createRenderer} from './renderer.js?v=25';
-import {fitFloor,projectFloor,floorCameraFrame,anchorStandingPerson} from './floor-map.js?v=25';
+import {createRenderer} from './renderer.js?v=26';
+import {fitFloor,projectFloor,floorCameraFrame,anchorStandingPerson} from './floor-map.js?v=26';
 const $=id=>document.getElementById(id),C=CVCore,TWIN=globalThis.TwinEngine,clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
 const names={
   person:'Người',chair:'Ghế',laptop:'Laptop',bottle:'Chai',cup:'Cốc','dining table':'Bàn',
@@ -34,7 +34,7 @@ let objWorker=null,objLoading=null,objReady=false,objectReady=false,objPending=n
 let sourceW=640,sourceH=480,renderer=null,items=[],lastSceneGraph={nodes:[],edges:[]},selection=null,groundOffset=0,lastGroundInfo=null,lastList=0,uiTab='studio',activeSampleId=null,floorplanHits=[];
 let lastPoseAt=0,lastObjAt=0,lastTileAt=0,tileIndex=0,rawFull=[],tiles=[],poseLatency=0,objLatency=0,e2eLatency=0,poseTimes=[],poseRateNum=0,statusText='';
 let frozen=false,snapshot=null,depthField=null,depthCloud=null,depthRaw=null,depthWorker=null,depthTask=null,analyzing=false,sourceBusy=false,snapshotTime=null;
-let bgRoomBusy=false,bgRoomTimer=null,lastLiveSampleAt=0,lastDriftCheckAt=0,liveSampleCanvas=null,liveSampleData=null,lastTelemetryUiAt=0;
+let bgRoomBusy=false,bgRoomTimer=null,videoPreviewTimer=null,lastLiveSampleAt=0,lastDriftCheckAt=0,liveSampleCanvas=null,liveSampleData=null,lastTelemetryUiAt=0;
 let replayActive=false,replayIndex=-1;
 let cameraKind='webcam',preferredFacing=((window.matchMedia?.('(pointer:coarse)')?.matches||navigator.maxTouchPoints>0)&&window.innerWidth<=960)?'environment':'user';
 let selectedDeviceId='',darkFrameStreak=0,camStartedAt=0;
@@ -197,6 +197,7 @@ function stop(){
   pendingPoseFrame=null;pendingRoomScan=null;lastPoseSourceFrame=null;lastDrawnPose=null;
   poseLatency=objLatency=e2eLatency=0;
   liveSceneBusy=false;bgRoomBusy=false;clearTimeout(bgRoomTimer);bgRoomTimer=null;
+  clearInterval(videoPreviewTimer);videoPreviewTimer=null;
   replayActive=false;replayIndex=-1;liveSampleData=null;lastLiveSampleAt=0;lastDriftCheckAt=0;
   darkFrameStreak=0;camStartedAt=0;
   if($('feed-warning'))$('feed-warning').hidden=true;
@@ -811,7 +812,7 @@ function refresh(force=false){
     selected:selection,
     wire:$('wire').checked,
     grid:$('grid').checked,
-    background:false,
+    background:!depthCloud&&isLiveCam,
     config:{...config,groundOffset},
     predicted:$('predicted').checked,
     models:$('models').checked,
@@ -1663,9 +1664,17 @@ async function openLocalCamera(explicitDeviceId=null,_autoRetried=false){
     let s;
     try{
       s=await navigator.mediaDevices.getUserMedia({video:videoCfg,audio:false});
-    }catch{
+    }catch(firstErr){
       if(targetId)selectedDeviceId='';
-      s=await navigator.mediaDevices.getUserMedia({video:true,audio:false});
+      try{
+        s=await navigator.mediaDevices.getUserMedia({video:true,audio:false});
+      }catch(secondErr){
+        const devs=(await navigator.mediaDevices.enumerateDevices().catch(()=>[])).filter(d=>d.kind==='videoinput'&&d.deviceId&&d.deviceId!==targetId);
+        for(const d of devs){
+          try{s=await navigator.mediaDevices.getUserMedia({video:{deviceId:{exact:d.deviceId}},audio:false});selectedDeviceId=d.deviceId;break;}catch{}
+        }
+        if(!s)throw secondErr||firstErr;
+      }
     }
     if(token!==session){s.getTracks().forEach(t=>t.stop());return;}
     if(!explicitDeviceId&&!_autoRetried){
@@ -1692,7 +1701,15 @@ async function openLocalCamera(explicitDeviceId=null,_autoRetried=false){
   }catch(e){
     if(token===session){
       demo();
-      toast(e.name==='NotAllowedError'?'Chưa cấp quyền camera. Cho phép camera hoặc dùng Ảnh/Video.':e.name==='NotFoundError'?'Không tìm thấy webcam. Hãy dùng QR Camera ĐT hoặc Tải Ảnh/Video.':e.message);
+      const msg=String(e?.message||'');
+      const hint=e?.name==='NotAllowedError'
+        ?'Chưa cấp quyền camera. Cho phép camera hoặc dùng Video mẫu / Tải Ảnh & Video.'
+        :e?.name==='NotFoundError'
+          ?'Không tìm thấy webcam trên máy. Hãy dùng Camera ĐT (QR) hoặc Video mẫu.'
+          :(e?.name==='NotReadableError'||/could not start video source/i.test(msg))
+            ?'Không mở được webcam (đang bị ứng dụng khác chiếm hoặc thiếu thiết bị thật). Bạn có thể chọn Video mẫu hoặc Camera ĐT (QR).'
+            :msg;
+      toast(hint);
     }
   }
 }
@@ -2016,6 +2033,17 @@ async function startVideo(source,name){
     if(token!==session)return;
     await v.play();
     await capture(v).then(b=>b.close());
+    // Render live video immediately in 3D viewport while WASM workers & depth lock warm up (<0.3s)
+    renderer?.setBackground(v,cfg());
+    refresh(true);
+    clearInterval(videoPreviewTimer);
+    videoPreviewTimer=setInterval(()=>{
+      if(token!==session||mode!=='camera'||frozen||depthCloud){
+        clearInterval(videoPreviewTimer);videoPreviewTimer=null;return;
+      }
+      renderer?.setBackground(v,cfg());
+      refresh(true);
+    },120);
     twinStore.pushEvent('room',`Phát video thực tế "${name}" qua hệ thống Bản sao số`);
     try{
       await ensureWorkers();
@@ -2033,7 +2061,7 @@ async function startVideo(source,name){
     cameraAuxLoop(token);
     if($('auto-twin-room')?.checked){
       clearTimeout(bgRoomTimer);
-      bgRoomTimer=setTimeout(()=>{if(token===session&&mode==='camera'&&!frozen)calibrateRoomInBackground(token,'video-auto-start');},500);
+      bgRoomTimer=setTimeout(()=>{if(token===session&&mode==='camera'&&!frozen)calibrateRoomInBackground(token,'video-auto-start');},150);
     }
   }catch(e){
     if(token===session){demo();toast(e.message);}

@@ -425,7 +425,7 @@ function webgl(T,OrbitControls,vp,onSelect,onStats){
     }else{
       grid.position.y=0;
     }
-    bgMesh.visible=false;
+    bgMesh.visible=Boolean(opts.background&&!(depthScene&&opts.depthMode!=='off'));
 
     // Only hard-clip to camera frustum when strictly in camera-only mode with room completion disabled.
     const cfg=opts.config;
@@ -520,9 +520,10 @@ function webgl(T,OrbitControls,vp,onSelect,onStats){
         sg.setIndex(new T.BufferAttribute(cloud.roomShell.indices,1));
         // FrontSide + inward normals = automatic dollhouse culling when viewing from outside/top!
         roomShellMesh=new T.Mesh(sg,new T.MeshStandardMaterial({
-          vertexColors:true,side:T.FrontSide,roughness:.94,transparent:true,opacity:.88,depthWrite:true,
-          polygonOffset:true,polygonOffsetFactor:3,polygonOffsetUnits:3
+          vertexColors:true,side:T.FrontSide,roughness:.94,transparent:true,opacity:.42,depthWrite:false,
+          polygonOffset:true,polygonOffsetFactor:4,polygonOffsetUnits:4
         }));
+        roomShellMesh.renderOrder=-1;
         const eg=new T.BufferGeometry();
         eg.setAttribute('position',new T.BufferAttribute(cloud.roomShell.edges,3));
         roomShellEdges=new T.LineSegments(eg,mats.roomEdge);
