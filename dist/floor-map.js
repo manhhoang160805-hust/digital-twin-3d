@@ -37,11 +37,59 @@ export function projectFloor(model,u,v){
   return {x:x*model.width,z:z*model.depth};
 }
 
+function standingFeet(person,model,w,h){
+  if(!model||person.poseHeld||person.missed||person.stale||person.predicting||person.proxy||person.posture?.support!=='standing')return [];
+  const hits=[];
+  for(const i of [15,16]){
+    const k=person.keypoints?.[i];
+    if(!k||!(k.score>=.55)||k.inferred||k.inFrame===false||!(k.y<h-5))continue;
+    const p=projectFloor(model,k.x/w,k.y/h);
+    if(!p)return [];
+    hits.push({i,...p});
+  }
+  return hits;
+}
+function centerOfFeet(feet){
+  return feet.length?{x:feet.reduce((n,p)=>n+p.x,0)/feet.length,z:feet.reduce((n,p)=>n+p.z,0)/feet.length}:null;
+}
 export function standingPosition(person,model,w,h){
-  if(person.stale||person.predicting||person.proxy||person.posture?.support!=='standing')return null;
-  const hits=[15,16].map(i=>person.keypoints?.[i])
-    .filter(p=>p&&p.score>=.55&&!p.inferred&&p.inFrame!==false&&p.y<h-5)
-    .map(p=>projectFloor(model,p.x/w,p.y/h));
-  if(!hits.length||hits.some(p=>!p))return null;
-  return {x:hits.reduce((n,p)=>n+p.x,0)/hits.length,z:hits.reduce((n,p)=>n+p.z,0)/hits.length};
+  return centerOfFeet(standingFeet(person,model,w,h));
+}
+
+// Inverse homography columns are homogeneous image rays for a unit rectangle.
+// Its two measured side lengths determine the common scale in camera metres.
+export function floorCameraFrame(model,aspect,fov){
+  if(!model||!(aspect>0&&Number.isFinite(aspect)&&fov>0&&fov<180))return null;
+  const [a,b,c,d,e,f,g,h]=model.h;
+  const tx=2*Math.tan(fov*Math.PI/360);
+  const ray=(u,v,s)=>[(u-.5*s)*tx,(.5*s-v)*tx/aspect,-s];
+  const side=ray(e-f*h,f*g-d,d*h-e*g);
+  const far=ray(c*h-b,a-c*g,b*g-a*h);
+  const origin=ray(b*f-c*e,c*d-a*f,a*e-b*d);
+  const sx=Math.hypot(...side)/model.width,sz=Math.hypot(...far)/model.depth;
+  const cosine=side.reduce((sum,v,i)=>sum+v*far[i],0)/(sx*sz*model.width*model.depth);
+  // An incorrect FOV or non-rectangular selection can still fit all four 2D corners.
+  if(!(sx>0&&sz>0&&Math.max(sx,sz)/Math.min(sx,sz)<=1.15&&Math.abs(cosine)<=.15))return null;
+  const scale=-Math.sign(origin[2])*2/(sx+sz);
+  if(![0,1].every(x=>[0,1].every(z=>scale*(origin[2]+x*side[2]+z*far[2])<-.05)))return null;
+  return {origin:origin.map(v=>v*scale),xAxis:side.map(v=>v*scale/model.width),zAxis:far.map(v=>v*scale/model.depth)};
+}
+
+export function anchorStandingPerson(person,model,frame,cfg,pitch=0){
+  const feet=standingFeet(person,model,cfg.width,cfg.height);
+  const floor=person.floorPositionM=centerOfFeet(feet);
+  person.floorAnchored=false;
+  if(!floor||!frame||!feet.every(({i})=>person.points?.[i]?.world?.every(Number.isFinite)))return;
+  const target=frame.origin.map((v,i)=>v+floor.x*frame.xAxis[i]+floor.z*frame.zAxis[i]);
+  // Match the pitch correction and camera origin used by placeInRoom.
+  const [x,y,z]=target,angle=person._pitchRectified?-pitch:0;
+  target[1]=cfg.cameraHeight-(cfg.groundOffset||0)+y*Math.cos(angle)-z*Math.sin(angle);
+  target[2]=y*Math.sin(angle)+z*Math.cos(angle);
+  const delta=target.map((v,j)=>v-feet.reduce((sum,{i})=>sum+person.points[i].world[j],0)/feet.length);
+  person.x+=delta[0];person.y+=delta[1];person.z+=delta[2];
+  for(const point of new Set([...(person.points||[]),...(person.landmarks||[])])){
+    if(point?.world)point.world=point.world.map((v,j)=>v+delta[j]);
+  }
+  person.depth=Math.max(.2,-person.z);
+  person.floorAnchored=true;
 }

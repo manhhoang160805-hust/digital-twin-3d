@@ -61,3 +61,17 @@ test('refreshes do not multiply inference samples or fabricate displayed-frame l
   assert.equal(twin.profiler.summary().e2e.p95,34);
   assert.equal(twin.profiler.summary().idConsistencyPct,null);
 });
+
+test('a single pose consumes only one of two overlapping detector tracks',()=>{
+  const pose={class:'person',bbox:[15,10,40,70]};
+  const boxes=[detection(3,11),detection(8,19)];
+  for(const ordered of [boxes,[...boxes].reverse()]){
+    const {matches,extra}=C.associatePersonDetections([pose],ordered);
+    assert.equal(matches.size,1);
+    assert.equal(extra.length,1);
+    assert.notEqual(matches.get(pose).track_id,extra[0].track_id);
+  }
+  const {matches}=C.associatePersonDetections([pose,{...pose,missed:true}],boxes.slice(0,1));
+  assert.equal(matches.size,1);assert.ok(matches.has(pose));
+});
+

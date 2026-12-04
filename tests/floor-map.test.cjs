@@ -29,3 +29,37 @@ test('reports foot position only for observed standing tracks with visible ankle
     assert.equal(standingPosition({...p,...change},model,640,480),null);
   }
 });
+
+test('six measured floor anchors carry the body and 33-point landmarks together',async()=>{
+  const {fitFloor,floorCameraFrame,anchorStandingPerson}=await api;
+  const cfg={width:800,height:600,fov:64,cameraHeight:1.45,groundOffset:.07};
+  const focal=cfg.width/(2*Math.tan(cfg.fov*Math.PI/360));
+  const yaw=.24, tilt=.29;
+  function camera(x,z){
+    const lateral=-1+x*Math.cos(yaw)+z*Math.sin(yaw);
+    const forward=3-x*Math.sin(yaw)+z*Math.cos(yaw);
+    return [lateral,-1.45*Math.cos(tilt)+forward*Math.sin(tilt),
+      -forward*Math.cos(tilt)-1.45*Math.sin(tilt)];
+  }
+  const uv=([x,y,z])=>[.5+x*focal/(-z*cfg.width),.5-y*focal/(-z*cfg.height)];
+  const model=fitFloor([[0,0],[2,0],[2,3],[0,3]].map(([x,z])=>uv(camera(x,z))),2,3);
+  const frame=floorCameraFrame(model,4/3,64);assert.ok(frame);
+  for(const x of [.3,1.6])for(const z of [.3,1.4,2.7]){
+    const ankle={world:[.1,.1,-2]},head={world:[.2,1.8,-2.1]};
+    const person={x:.1,y:.1,z:-2,posture:{support:'standing'},points:[],keypoints:[],landmarks:[head,ankle]};
+    const expected=camera(x,z),[u,v]=uv(expected);
+    person.points[15]=ankle;person.keypoints[15]={x:u*800,y:v*600,score:.99};
+    anchorStandingPerson(person,model,frame,cfg);
+    assert.ok(person.floorAnchored);
+    assert.ok(Math.hypot(person.floorPositionM.x-x,person.floorPositionM.z-z)<1e-8);
+    expected[1]+=cfg.cameraHeight-cfg.groundOffset;
+    assert.ok(Math.hypot(...ankle.world.map((v,i)=>v-expected[i]))<1e-8);
+    assert.ok(Math.abs(head.world[1]-ankle.world[1]-1.7)<1e-8);
+    person.missed=true;
+    const before=[...head.world];
+    anchorStandingPerson(person,model,frame,cfg);
+    assert.equal(person.floorPositionM,null);assert.equal(person.floorAnchored,false);
+    assert.deepEqual(head.world,before);
+  }
+  assert.equal(floorCameraFrame({...model,width:8},4/3,64),null);
+});
