@@ -2,7 +2,7 @@
 <html lang="vi">
 <head>
   <meta charset="utf-8">
-  <title>Spatial Lab V24 — Automated Verification Suite</title>
+  <title>Spatial Lab V25 — Automated Verification Suite</title>
   <style>
     body{background:#0d1117;color:#e6edf3;font:13px/1.6 ui-monospace,Consolas,monospace;padding:24px;max-width:1080px;margin:auto}
     h1{font-size:20px;color:#c9f77a;margin:0 0 8px}
@@ -14,12 +14,12 @@
   </style>
 </head>
 <body>
-  <h1>Spatial Lab V24 — Regression & Deep Perception Test Suite</h1>
+  <h1>Spatial Lab V25 — Regression & Deep Perception Test Suite</h1>
   <div id="summary" class="summary">Running tests…</div>
   <div id="results"></div>
-  <script src="cv-core.js?v=24"></script>
-  <script src="reconstruction.js?v=24"></script>
-  <script src="twin-store.js?v=24"></script>
+  <script src="cv-core.js?v=25"></script>
+  <script src="reconstruction.js?v=25"></script>
+  <script src="twin-store.js?v=25"></script>
   <script>
     const C = window.CVCore, R = window.Reconstruction, TWIN = window.TwinEngine;
     const results = [];
@@ -1429,6 +1429,83 @@
         const L = Math.hypot(nm[k], nm[k + 1], nm[k + 2]);
         assert(Number.isFinite(L) && L > 0.98 && L < 1.02, `Expected unit normal, got length=${L}`);
       }
+    });
+
+    test('V25-01: Live video lift uses rectified floor-ray depth and never teleports onto stale 5.5m wall depthField', () => {
+      const kp = Array.from({ length: 17 }, () => ({ x: 320, y: 200, score: 0.1 }));
+      kp[5] = { x: 300, y: 165, score: 0.9 }; kp[6] = { x: 340, y: 165, score: 0.9 };
+      kp[11] = { x: 305, y: 245, score: 0.9 }; kp[12] = { x: 335, y: 245, score: 0.9 };
+      kp[13] = { x: 305, y: 330, score: 0.9 }; kp[14] = { x: 335, y: 330, score: 0.9 };
+      kp[15] = { x: 305, y: 420, score: 0.9 }; kp[16] = { x: 335, y: 420, score: 0.9 };
+      const track = { id: 'P1', class: 'person', bbox: [280, 120, 80, 310], score: 0.95, keypoints: kp };
+      const staleField = { width: 16, height: 12, depths: new Float32Array(16 * 12).fill(5.5) };
+      const roomShell = { bounds: { floorY: 0, backZ: -6 }, camPitch: 0 };
+      const livePerson = CVCore.lift(track, { ...cfg, liveDynamic: true, roomShell }, 0, staleField);
+      assert(livePerson.depthMethod.includes('Tia sàn 3D'), `Expected floor-ray method, got "${livePerson.depthMethod}"`);
+      assert(livePerson.depth > 2.6 && livePerson.depth < 4.5, `Expected floor-ray depth ~3.8m (not 5.5m wall), got ${livePerson.depth.toFixed(2)}`);
+    });
+
+    test('V25-02: estimateDepth compensates 60deg yaw shoulder foreshortening via local3D', () => {
+      const kpFront = Array.from({ length: 17 }, () => ({ x: 320, y: 150, score: 0.1 }));
+      kpFront[5] = { x: 260, y: 150, score: 0.95, local3D: { x: -0.2, y: -0.3, z: 0 } };
+      kpFront[6] = { x: 360, y: 150, score: 0.95, local3D: { x: 0.2, y: -0.3, z: 0 } };
+      const dFront = CVCore.estimateDepth({ class: 'person', bbox: [250, 80, 120, 160], keypoints: kpFront }, cfg).depth;
+
+      const kpTurn = Array.from({ length: 17 }, () => ({ x: 320, y: 150, score: 0.1 }));
+      kpTurn[5] = { x: 285, y: 150, score: 0.95, local3D: { x: -0.1, y: -0.3, z: -0.1732 } };
+      kpTurn[6] = { x: 335, y: 150, score: 0.95, local3D: { x: 0.1, y: -0.3, z: 0.1732 } };
+      const dTurn = CVCore.estimateDepth({ class: 'person', bbox: [275, 80, 70, 160], keypoints: kpTurn }, cfg).depth;
+      assert(Math.abs(dTurn - dFront) / dFront < 0.20, `Turned depth ${dTurn.toFixed(2)} drifted vs front ${dFront.toFixed(2)}`);
+    });
+
+    test('V25-03: CameraDriftDetector separates uniform lighting gain, coherent pan, and instant scene-cut', () => {
+      const W = 48, H = 36;
+      const det = new TwinEngine.CameraDriftDetector();
+      const mkPattern = (gain, shiftX, cut) => {
+        const buf = new Uint8ClampedArray(W * H * 4);
+        for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+          const sx = x + shiftX, p = (y * W + x) * 4;
+          const stripe = Math.sin(sx * 0.45) * 0.5 + 0.5;
+          const vBand = Math.cos(y * 0.40) * 0.5 + 0.5;
+          const r = cut ? ((x < W / 2) !== (y < H / 2) ? 235 : 15) : (25 + stripe * 115);
+          const g = cut ? ((x < W / 2) !== (y < H / 2) ? 20 : 230) : (30 + vBand * 110);
+          const b = cut ? ((x < W / 2) === (y < H / 2) ? 225 : 20) : (25 + (stripe * 0.6 + vBand * 0.4) * 115);
+          buf[p] = Math.min(255, Math.round(r * gain));
+          buf[p + 1] = Math.min(255, Math.round(g * gain));
+          buf[p + 2] = Math.min(255, Math.round(b * gain));
+          buf[p + 3] = 255;
+        }
+        return buf;
+      };
+      det.lockReference(mkPattern(1.0, 0, false), W, H, []);
+      const lit = det.evaluate(mkPattern(1.5, 0, false), W, H, []);
+      assert(!lit.recalibrate && lit.drift < 0.04, `Lighting change should stay locked (drift=${lit.drift.toFixed(3)})`);
+      const panned = det.evaluate(mkPattern(1.0, 4, false), W, H, []);
+      assert.equal(panned.motionKind, 'pan', `Expected coherent pan classification, got ${panned.motionKind} (drift=${panned.drift.toFixed(3)})`);
+      assert(panned.panDx !== 0, 'Expected non-zero panDx on horizontal camera pan');
+      const cut = det.evaluate(mkPattern(1.0, 0, true), W, H, []);
+      assert(cut.sceneCut && cut.recalibrate, `Expected instant sceneCut=true on hard scene change (drift=${cut.drift.toFixed(3)})`);
+    });
+
+    test('V25-04: estimateObjectYawPCA recovers ~35deg rotated furniture yaw while ignoring far-wall background', () => {
+      const FW = 64, FH = 48, depths = new Float32Array(FW * FH).fill(5.2);
+      const f = cfg.width / (2 * Math.tan(cfg.fov * Math.PI / 360));
+      const yawTrue = 35 * Math.PI / 180;
+      for (let gy = 26; gy <= 35; gy++) {
+        for (let gx = 16; gx <= 48; gx++) {
+          const px = (gx / (FW - 1)) * cfg.width;
+          const rx = (px - cfg.width / 2) / f;
+          const denom = Math.cos(yawTrue) - rx * Math.sin(yawTrue);
+          const u = (2.4 * rx) / denom;
+          if (Math.abs(u) <= 0.82) {
+            depths[gy * FW + gx] = 2.4 + u * Math.sin(yawTrue);
+          }
+        }
+      }
+      const yawEst = R.estimateObjectYawPCA({ width: FW, height: FH, depths }, { bbox: [130, 240, 380, 130] }, cfg, 0);
+      assert(yawEst != null, 'Expected non-null PCA yaw for anisotropic rotated desk');
+      const errDeg = Math.abs(yawEst - yawTrue) * 180 / Math.PI;
+      assert(errDeg < 12, `Expected PCA yaw near +35 deg, got ${(yawEst * 180 / Math.PI).toFixed(1)} deg (err=${errDeg.toFixed(1)})`);
     });
 
     // Render report

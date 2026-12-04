@@ -1635,6 +1635,68 @@ const PHYS_BOUNDS={
 };
 const SUPPORT_SURFACES=new Set(['dining table','desk','cabinet','shelf','bookcase','couch','bed']);
 
+// Estimate horizontal 3D yaw angle of furniture from its foreground depth patch using 2D PCA in gravity-aligned XZ space.
+function estimateObjectYawPCA(field,item,cfg,camPitch=0){
+  if(!field?.depths||!item?.bbox||!cfg?.width||!cfg?.height)return null;
+  const f=cfg.width/(2*Math.tan((cfg.fov||60)*Math.PI/360));
+  const [bx,by,bw,bh]=item.bbox;
+  const poly=item.polygon?.length>=3?item.polygon:null;
+  const pointInPoly=(px,py)=>{
+    let inside=false;
+    for(let i=0,j=poly.length-1;i<poly.length;j=i++){
+      const [xi,yi]=poly[i],[xj,yj]=poly[j];
+      if(((yi>py)!==(yj>py))&&(px<(xj-xi)*(py-yi)/(yj-yi||1e-6)+xi))inside=!inside;
+    }
+    return inside;
+  };
+  let minX=bx+bw*.175,maxX=bx+bw*.825,minY=by+bh*.175,maxY=by+bh*.825;
+  if(poly){
+    minX=Infinity;minY=Infinity;maxX=-Infinity;maxY=-Infinity;
+    for(const [px,py] of poly){minX=Math.min(minX,px);minY=Math.min(minY,py);maxX=Math.max(maxX,px);maxY=Math.max(maxY,py);}
+  }
+  const samples=[];
+  for(let gy=0;gy<7;gy++)for(let gx=0;gx<7;gx++){
+    const px=minX+(maxX-minX)*((gx+.5)/7),py=minY+(maxY-minY)*((gy+.5)/7);
+    if(poly&&!pointInPoly(px,py))continue;
+    const u=clamp(Math.round(px/cfg.width*(field.width-1)),0,field.width-1);
+    const v=clamp(Math.round(py/cfg.height*(field.height-1)),0,field.height-1);
+    const d=field.depths[v*field.width+u];
+    if(Number.isFinite(d)&&d>.25&&d<14)samples.push({px,py,d});
+  }
+  if(samples.length<10)return null;
+  const sortedD=samples.map(s=>s.d).sort((a,b)=>a-b);
+  const medD=sortedD[Math.floor(sortedD.length/2)];
+  const cp=Math.cos(-camPitch),sp=Math.sin(-camPitch);
+  const pts=[];
+  for(const s of samples){
+    if(s.d>medD+.35)continue;
+    const rx=(s.px-cfg.width/2)/f,ry0=-(s.py-cfg.height/2)/f;
+    const X=rx*s.d;
+    const Z=(ry0*s.d)*sp-s.d*cp;
+    if(Number.isFinite(X)&&Number.isFinite(Z))pts.push([X,Z]);
+  }
+  if(pts.length<10)return null;
+  let mx=0,mz=0;
+  for(const [x,z] of pts){mx+=x;mz+=z;}
+  mx/=pts.length;mz/=pts.length;
+  let cxx=0,czz=0,cxz=0;
+  for(const [x,z] of pts){const dx=x-mx,dz=z-mz;cxx+=dx*dx;czz+=dz*dz;cxz+=dx*dz;}
+  cxx/=pts.length;czz/=pts.length;cxz/=pts.length;
+  const tr=cxx+czz,det=cxx*czz-cxz*cxz;
+  const disc=Math.sqrt(Math.max(0,tr*tr*.25-det));
+  const l1=tr*.5+disc,l2=Math.max(1e-5,tr*.5-disc);
+  if(l1/l2<1.85)return null;
+  const theta=.5*Math.atan2(2*cxz,cxx-czz);
+  let yaw=-theta;
+  const normAngle=a=>{while(a>Math.PI)a-=Math.PI*2;while(a<-Math.PI)a+=Math.PI*2;return a;};
+  yaw=normAngle(yaw);
+  if(Math.sin(yaw)*(-mx)+Math.cos(yaw)*(-mz)<0)yaw=normAngle(yaw+Math.PI);
+  for(const snap of [0,Math.PI/2,-Math.PI/2,Math.PI,-Math.PI]){
+    if(Math.abs(yaw-snap)<.175)return snap=== -Math.PI?Math.PI:snap;
+  }
+  return yaw;
+}
+
 // Puts people and furniture into one physically consistent, collision-free room:
 // - Floor-contact ray depth fusion keeps foreground floor/rug people strictly in front of farther furniture
 // - Realistic furniture dimensions strictly grounded on floorY
@@ -1802,9 +1864,18 @@ function placeInRoom(items,cfg,room){
       o.depth=Math.max(.2,-o.z);
     }
   }
+  if(cfg.depthField){
+    for(const o of objects){
+      if(!['dining table','desk','couch','bench','bed','cabinet','bookcase'].includes(o.class))continue;
+      if(o.wallSide==='leftWall'||o.wallSide==='rightWall')continue;
+      const pcaYaw=estimateObjectYawPCA(cfg.depthField,o,cfg,camPitch);
+      if(pcaYaw!=null&&(o.class==='dining table'||o.class==='desk'||o.class==='bench'||Math.abs(pcaYaw)>.18)){
+        o.yaw=pcaYaw;
+      }
+    }
+  }
 
   const tables=objects.filter(o=>o.class==='dining table'||o.class==='desk');
-  const deskLinks=[];
 
   // 2. People: physically grounded standing, collision-free chair/sofa sitting, or floor-sitting.
   for(const p of persons){
@@ -1830,7 +1901,6 @@ function placeInRoom(items,cfg,room){
     }
     p.yaw=yawRad;
     const fx=Math.sin(yawRad),fz=Math.cos(yawRad);
-    if(sup==='sitting'&&nearDesk2D)deskLinks.push({p,desk:nearDesk2D,fx,fz});
 
     const floorSit=sup==='sitting'&&p.posture?.style?.seat==='floor';
 
@@ -2027,16 +2097,6 @@ function placeInRoom(items,cfg,room){
     }
   }
 
-  // 2b. POST-SEATING open-leg desk alignment (fixes side-profile person vs desk depth gap cleanly!)
-  for(const {p,desk,fx} of deskLinks){
-    if(Math.abs(fx)>.55&&persons.length<=2){
-      desk.z=p.z;
-      desk.depth=Math.max(.2,-desk.z);
-      const idealX=p.x+fx*(.30*s+desk.w*.5);
-      if(Math.abs(desk.x-idealX)>.25)desk.x=desk.x*.25+idealX*.75;
-    }
-  }
-
   const allSeatsAndObjs=()=>[...objects,...added];
   const movePersonWithSeat=(p,dx,dz)=>{
     if(Math.abs(dx)<1e-4&&Math.abs(dz)<1e-4)return;
@@ -2053,8 +2113,8 @@ function placeInRoom(items,cfg,room){
     for(const p of persons){
       const k=p.points||[];
       const torsoPts=[5,6,11,12].map(i=>k[i]).filter(q=>q?.score>=.42&&q.world);
-      const tx=torsoPts.length?torsoPts.reduce((a,q)=>a+q.world[0],0)/torsoPts.length:p.x;
-      const tz=torsoPts.length?torsoPts.reduce((a,q)=>a+q.world[2],0)/torsoPts.length:p.z;
+      let tx=torsoPts.length?torsoPts.reduce((a,q)=>a+q.world[0],0)/torsoPts.length:p.x;
+      let tz=torsoPts.length?torsoPts.reduce((a,q)=>a+q.world[2],0)/torsoPts.length:p.z;
       const fx=Math.sin(p.yaw||0),fz=Math.cos(p.yaw||0);
       const standing=p.posture?.support==='standing';
       const rT=standing?.28*s:.23*s;
@@ -2063,24 +2123,26 @@ function placeInRoom(items,cfg,room){
         const isTable=t.class==='dining table'||t.class==='desk';
         if(!isTable&&!standing)continue;
         const hx=t.w*.5+rT+.04*s,hz=t.d*.5+rT+.04*s;
-        const dx=tx-t.x,dz=tz-t.z;
+        const cos=Math.cos(t.yaw||0),sin=Math.sin(t.yaw||0);
+        const dx=(tx-t.x)*cos-(tz-t.z)*sin,dz=(tx-t.x)*sin+(tz-t.z)*cos;
         if(Math.abs(dx)<hx&&Math.abs(dz)<hz){
           // Push strictly outside along -facing (for seated people at a table) or shortest axis (for standing)
           let px=0,pz=0;
           if(!standing&&isTable){
-            if(Math.abs(fz)>=Math.abs(fx)){
-              const targetZ=fz>=0?(t.z-hz):(t.z+hz);
-              pz=targetZ-tz;
+            const localX=fx*cos-fz*sin,localZ=fx*sin+fz*cos;
+            if(Math.abs(localZ)>=Math.abs(localX)){
+              pz=(localZ>=0?-hz:hz)-dz;
             }else{
-              const targetX=fx>=0?(t.x-hx):(t.x+hx);
-              px=targetX-tx;
+              px=(localX>=0?-hx:hx)-dx;
             }
           }else{
             const penX=hx-Math.abs(dx),penZ=hz-Math.abs(dz);
             if(penX<penZ)px=(dx>=0?1:-1)*penX;
             else pz=(dz>=0?1:-1)*penZ;
           }
-          movePersonWithSeat(p,px,pz);
+          const worldX=px*cos+pz*sin,worldZ=-px*sin+pz*cos;
+          movePersonWithSeat(p,worldX,worldZ);
+          tx+=worldX;tz+=worldZ;
         }
       }
     }
@@ -2440,6 +2502,6 @@ function extractUnknownDepthObjects(cloud,semantic,existingItems,room,cfg){
   return out;
 }
 
-root.Reconstruction={humanMesh,visibleBodyMesh,shapeFromMask,sampleVisualAppearance,extractSemanticObjects,extractUnknownDepthObjects,sceneGeometry,smoothBackgroundGrid,sample,proxySkeleton,placeInRoom,rescueBodyPixPeople};
+root.Reconstruction={humanMesh,visibleBodyMesh,shapeFromMask,sampleVisualAppearance,extractSemanticObjects,extractUnknownDepthObjects,sceneGeometry,smoothBackgroundGrid,estimateObjectYawPCA,sample,proxySkeleton,placeInRoom,rescueBodyPixPeople};
 if(typeof module!=='undefined')module.exports=root.Reconstruction;
 })(typeof globalThis!=='undefined'?globalThis:this);

@@ -135,6 +135,30 @@ class CameraDriftDetector{
     this.ref=this.extractSignature(rgba,width,height,personBoxes);
     this.streak=0;this.lastScore=0;
   }
+  // Compare the same background cells with and without a small translation.
+  // Demand agreement across the image so a single moving object cannot vote alone.
+  hasSmallShift(rgba,width,height,cur,meanShift){
+    const W=this.gridW,H=this.gridH;
+    const stepX=Math.max(1,Math.round(width/(2*W))),stepY=Math.max(1,Math.round(height/(2*H)));
+    for(const [dx,dy] of [[stepX,0],[-stepX,0],[0,stepY],[0,-stepY]]){
+      const base=[0,0,0,0],shifted=[0,0,0,0],counts=[0,0,0,0];
+      for(let y=1;y<H-1;y++)for(let x=1+(y%2);x<W-1;x+=2){
+        const i=y*W+x;
+        if(!this.ref.validMask[i]||!cur.validMask[i]||!cur.validMask[i+Math.sign(dx)+Math.sign(dy)*W])continue;
+        const px=Math.floor((x+.5)*width/W)+dx,py=Math.floor((y+.5)*height/H)+dy;
+        if(px<0||px>=width||py<0||py>=height)continue;
+        const p=(py*width+px)*4,q=Number(x>=W/2)+2*Number(y>=H/2);
+        for(let c=0;c<3;c++){
+          const expected=clamp(this.ref.sig[3*i+c]+meanShift[c],0,1);
+          base[q]+=Math.abs(cur.sig[3*i+c]-expected);
+          shifted[q]+=Math.abs(rgba[p+c]/255-expected);
+        }
+        counts[q]++;
+      }
+      if(base.filter((b,q)=>counts[q]>=6&&b>counts[q]*3*.035&&shifted[q]<b*.55).length>=3)return true;
+    }
+    return false;
+  }
   evaluate(rgba,width,height,personBoxes=[]){
     const cur=this.extractSignature(rgba,width,height,personBoxes);
     if(!cur)return {drift:0,recalibrate:false};
@@ -173,9 +197,47 @@ class CameraDriftDetector{
     }
     const score=Math.min(addResidual,mulResidual)/(3*count);
     this.lastScore=score;
-    if(score>=.135)this.streak++;
-    else this.streak=Math.max(0,this.streak-1);
-    return {drift:score,recalibrate:this.streak>=2};
+    let panDx=0,panDy=0,sceneCut=false,motionKind=score<.05?'static':'drift';
+    if(score>=.10){
+      let bestShiftScore=score,bestDx=0,bestDy=0;
+      const W=this.gridW,H=this.gridH;
+      for(let dy=-2;dy<=2;dy++)for(let dx=-3;dx<=3;dx++){
+        if(dx===0&&dy===0)continue;
+        let sRes=0,ov=0;
+        for(let gy=0;gy<H;gy++){
+          const ny=gy+dy;if(ny<0||ny>=H)continue;
+          for(let gx=0;gx<W;gx++){
+            const nx=gx+dx;if(nx<0||nx>=W)continue;
+            const i0=gy*W+gx,i1=ny*W+nx;
+            if(!this.ref.validMask[i0]||!cur.validMask[i1])continue;
+            ov++;
+            for(let c=0;c<3;c++){
+              sRes+=Math.abs(cur.sig[i1*3+c]-clamp(this.ref.sig[i0*3+c]*gain[c],0,1));
+            }
+          }
+        }
+        if(ov>=12){
+          const sh=sRes/(3*ov);
+          if(sh<bestShiftScore){bestShiftScore=sh;bestDx=dx;bestDy=dy;}
+        }
+      }
+      if(bestShiftScore<score*.72&&bestShiftScore<.13&&(bestDx!==0||bestDy!==0)){
+        motionKind='pan';
+        panDx=bestDx/W;
+        panDy=bestDy/H;
+      }else if(score>=.24){
+        motionKind='scene-cut';
+        sceneCut=true;
+      }
+    }
+    if(sceneCut){
+      this.streak=2;
+    }else if(score>=.135||(score>.035&&this.hasSmallShift(rgba,width,height,cur,meanShift))){
+      this.streak++;
+    }else{
+      this.streak=Math.max(0,this.streak-1);
+    }
+    return {drift:score,recalibrate:sceneCut||this.streak>=2,sceneCut,panDx,panDy,motionKind};
   }
 }
 

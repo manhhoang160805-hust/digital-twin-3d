@@ -80,7 +80,7 @@ function webgl(T,OrbitControls,vp,onSelect,onStats){
   };
 
   let records=new Map(),data=[],selection=null,settings={},active=true,lastFrame=0,frames=0,fpsStart=performance.now();
-  let depthScene=null,depthPoints=null,depthMesh=null,occludedMeshObj=null,roomShellMesh=null,roomShellEdges=null,linksGroup=null,linksKey='',cropKey='',viewMode='camera';
+  let depthScene=null,depthPoints=null,depthMesh=null,occludedMeshObj=null,roomShellMesh=null,roomShellEdges=null,linksGroup=null,linksKey='',cropKey='',viewMode='camera',roomTexture=null,hdMapActive=false;
   const LINK_COLORS={seat:0x74d9dd,work:0xc9f77a,use:0xffe27a,support:0xb7a1f5,gaze:0xff9b6a};
   const linkMats={
     seat:new T.LineBasicMaterial({color:LINK_COLORS.seat,transparent:true,opacity:.78}),
@@ -461,21 +461,38 @@ function webgl(T,OrbitControls,vp,onSelect,onStats){
     for(const obj of [depthPoints,depthMesh,occludedMeshObj,roomShellMesh,roomShellEdges]){
       if(obj){scene.remove(obj);obj.geometry.dispose();if(obj.material!==mats.roomEdge)obj.material.dispose();}
     }
+    if(roomTexture){roomTexture.dispose();roomTexture=null;}
+    hdMapActive=false;
     depthPoints=depthMesh=occludedMeshObj=roomShellMesh=roomShellEdges=null;
   }
 
-  function setDepthScene(cloud){
+  function setDepthScene(cloud,texSource=null){
     clearDepthObjects();
     depthScene=cloud;cropKey='';
     if(cloud){
-      const geom=()=>{
+      const geom=(withUv=false)=>{
         const g=new T.BufferGeometry();
         g.setAttribute('position',new T.BufferAttribute(cloud.positions,3));
         g.setAttribute('color',new T.BufferAttribute(cloud.colors,3));
+        if(withUv&&cloud.uvs?.length===cloud.count*2){
+          const uvFlip=new Float32Array(cloud.count*2);
+          for(let i=0;i<cloud.count;i++){uvFlip[i*2]=cloud.uvs[i*2];uvFlip[i*2+1]=1-cloud.uvs[i*2+1];}
+          g.setAttribute('uv',new T.BufferAttribute(uvFlip,2));
+        }
         return g;
       };
-      depthPoints=new T.Points(geom(),new T.PointsMaterial({size:.05,vertexColors:true,sizeAttenuation:true}));
-      depthMesh=new T.Mesh(geom(),new T.MeshStandardMaterial({vertexColors:true,side:T.DoubleSide,roughness:.94,flatShading:false}));
+      if(texSource&&(texSource.width||texSource.videoWidth)>0){
+        try{
+          roomTexture=new T.CanvasTexture(texSource);
+          roomTexture.colorSpace=T.SRGBColorSpace;
+          roomTexture.anisotropy=Math.min(8,renderer.capabilities?.getMaxAnisotropy?.()||4);
+          roomTexture.minFilter=T.LinearMipmapLinearFilter;
+          roomTexture.magFilter=T.LinearFilter;
+          roomTexture.needsUpdate=true;
+        }catch{roomTexture=null;}
+      }
+      depthPoints=new T.Points(geom(false),new T.PointsMaterial({size:.05,vertexColors:true,sizeAttenuation:true}));
+      depthMesh=new T.Mesh(geom(true),new T.MeshStandardMaterial({vertexColors:true,side:T.DoubleSide,roughness:.94,flatShading:false}));
       scene.add(depthPoints,depthMesh);
 
       if(cloud.occludedMesh){
@@ -522,6 +539,14 @@ function webgl(T,OrbitControls,vp,onSelect,onStats){
     // Never overlay floating dots on top of surface mode!
     depthPoints.visible=mode==='points';
     depthMesh.visible=mode==='surface';
+    const wantHd=Boolean(roomTexture&&depthMesh?.geometry?.getAttribute('uv')&&settings.hdTexture!==false&&settings.sampledColors!==false&&!settings.semanticColor);
+    if(depthMesh&&wantHd!==hdMapActive){
+      hdMapActive=wantHd;
+      depthMesh.material.map=wantHd?roomTexture:null;
+      depthMesh.material.vertexColors=!wantHd;
+      depthMesh.material.roughness=wantHd?.90:.94;
+      depthMesh.material.needsUpdate=true;
+    }
     if(occludedMeshObj)occludedMeshObj.visible=showPred&&settings.occludedFill!==false;
     if(roomShellMesh)roomShellMesh.visible=showPred&&settings.roomShell!==false;
     if(roomShellEdges)roomShellEdges.visible=showPred&&settings.roomShell!==false&&mode!=='off';

@@ -481,8 +481,13 @@ function estimateDepth(track,cfg){
       height=cfg.humanHeight*.29;
       method='Tỉ lệ thân vai–hông giả định';
     }else if([5,6].every(i=>valid(k[i],.42))&&dist(k[5],k[6])>14){
-      // Account for foreshortening when turned sideways using head scale if available.
+      // Account for 3D yaw foreshortening when turned sideways using local3D or head scale.
       let sw=dist(k[5],k[6]);
+      if(finite3(k[5].local3D)&&finite3(k[6].local3D)){
+        const dx3=k[6].local3D.x-k[5].local3D.x,dz3=k[6].local3D.z-k[5].local3D.z;
+        const cosYaw=clamp(Math.abs(dx3)/Math.max(1e-4,Math.hypot(dx3,dz3)),.45,1);
+        sw=Math.max(sw,dist(k[5],k[6])/cosYaw);
+      }
       if(valid(k[3],.4)&&valid(k[4],.4))sw=Math.max(sw,dist(k[3],k[4])*2.2);
       else if(valid(k[0],.4)&&(valid(k[3],.4)||valid(k[4],.4))){
         const ear=valid(k[3],.4)?k[3]:k[4];
@@ -874,12 +879,54 @@ function sampleObjectDepth(field,item,cfg){
   return values[Math.min(values.length-1,Math.floor(values.length*q))];
 }
 
+// Intersect lowest visible ankle ray with rectified 3D room floor plane for zero-drift live video depth.
+function floorRayDepthForAnkles(track,cfg,groundOffset=0){
+  if(track.class!=='person'||!track.keypoints||cfg.roomShell?.bounds?.floorY==null)return null;
+  const k=track.keypoints;
+  const ankles=[15,16].filter(i=>valid(k[i],.42)&&Number.isFinite(k[i].x)&&Number.isFinite(k[i].y)&&k[i].y<cfg.height-6);
+  if(!ankles.length)return null;
+  const low=ankles.map(i=>k[i]).sort((a,b)=>b.y-a.y)[0];
+  const f=cfg.width/(2*Math.tan(cfg.fov*Math.PI/360));
+  const rx=(low.x-cfg.width/2)/f,ry0=-(low.y-cfg.height/2)/f;
+  const pitch=cfg.roomShell.camPitch||0,cp=Math.cos(-pitch),sp=Math.sin(-pitch);
+  const ry=ry0*cp+sp,rz=ry0*sp-cp;
+  if(ry>=-.02)return null;
+  const cy=cfg.cameraHeight-(groundOffset||0);
+  const yTarget=cfg.roomShell.bounds.floorY+.05*((cfg.humanHeight||1.7)/1.7);
+  const t=(yTarget-cy)/ry;
+  const zDepth=-t*rz;
+  const maxBack=Math.max(6.5,Math.abs(cfg.roomShell.bounds.backZ||4)+.9);
+  return t>.45&&t<12&&zDepth>=.45&&zDepth<=maxBack?zDepth:null;
+}
+
 function lift(track,cfg,groundOffset=0,field=null){
   const estimate=estimateDepth(track,cfg),f=estimate.f,b=track.bbox;
-  const sampled=track.class==='person'?(samplePersonDepth(field,track.keypoints,cfg)||sampleDepth(field,b,cfg)):sampleObjectDepth(field,track,cfg);
   const reliableAnat=track.class==='person'&&Number.isFinite(estimate.depth)&&/chiều cao|thân|vai/.test(estimate.method||'');
-  let depth=sampled||estimate.depth,method=sampled?'Depth Anything V2 · sâu tương đối':estimate.method;
-  if(reliableAnat&&sampled)depth=clamp(sampled,estimate.depth*.62,estimate.depth*1.48);
+  let depth=estimate.depth,method=estimate.method;
+  if(cfg.liveDynamic){
+    if(track.class==='person'){
+      const floorD=floorRayDepthForAnkles(track,cfg,groundOffset);
+      if(floorD!=null){
+        depth=reliableAnat?clamp(floorD,estimate.depth*.62,estimate.depth*1.48):floorD;
+        method='Tia sàn 3D · trực tiếp';
+      }else{
+        method=estimate.method+' · trực tiếp';
+      }
+    }else{
+      const sampledObj=sampleObjectDepth(field,track,cfg);
+      if(sampledObj!=null&&sampledObj>=estimate.depth*.55&&sampledObj<=estimate.depth*1.45){
+        depth=sampledObj;
+        method='Depth Anything V2 · đã kiểm chứng tỉ lệ';
+      }
+    }
+  }else{
+    const sampled=track.class==='person'?(samplePersonDepth(field,track.keypoints,cfg)||sampleDepth(field,b,cfg)):sampleObjectDepth(field,track,cfg);
+    if(sampled){
+      depth=sampled;
+      method='Depth Anything V2 · sâu tương đối';
+      if(reliableAnat)depth=clamp(sampled,estimate.depth*.62,estimate.depth*1.48);
+    }
+  }
   if(track.depthFilter&&Number.isFinite(track.seen)&&!track.predicting){
     depth=clamp(track.depthFilter.filter(depth,track.seen,1),.38,15);
   }
@@ -893,7 +940,7 @@ function lift(track,cfg,groundOffset=0,field=null){
     if(anchors.length){
       const pixel={x:anchors.reduce((s,p)=>s+p.x,0)/anchors.length,y:anchors.reduce((s,p)=>s+p.y,0)/anchors.length};
       const local=mean3(anchors.map(p=>p.local3D));
-      if(field){
+      if(field&&!cfg.liveDynamic){
         const ptDepth=sampleDepth(field,[pixel.x-8,pixel.y-8,16,16],cfg);
         if(ptDepth){
           let dUse=reliableAnat?clamp(ptDepth,estimate.depth*.62,estimate.depth*1.48):ptDepth;
@@ -1487,6 +1534,23 @@ function duplicatePerson(a,b){
   const [small,large]=a.bbox[2]*a.bbox[3]<b.bbox[2]*b.bbox[3]?[a,b]:[b,a];
   return overlapFraction(small.bbox,large.bbox)>.8&&iou(a.bbox,b.bbox)>.45;
 }
+// A detector observation can confirm at most one pose. Preserve additional
+// detector tracks even when several people overlap a single pose box.
+function associatePersonDetections(poses,detections){
+  const pairs=[];
+  for(const pose of poses)for(const box of detections){
+    if(!samePerson(pose,box)&&!duplicatePerson(pose,box))continue;
+    const exact=pose.track_id!=null&&pose.track_id===box.track_id;
+    pairs.push({pose,box,score:(exact?4:0)+(pose.missed||pose.predicting?0:1)+iou(pose.bbox,box.bbox)});
+  }
+  const matches=new Map(),used=new Set();
+  for(const {pose,box} of pairs.sort((a,b)=>b.score-a.score)){
+    if(matches.has(pose)||used.has(box))continue;
+    matches.set(pose,box);
+    used.add(box);
+  }
+  return {matches,extra:detections.filter(box=>!used.has(box))};
+}
 function dedupePeople(list){
   const out=[];
   for(const p of [...list].sort((a,b)=>personQuality(b)-personQuality(a))){
@@ -1679,6 +1743,7 @@ function enhanceLowLightRGBA(rgba,meanLuma){
 }
 
 root.CVCore={
+  associatePersonDetections,
   clipCameraPolygon,clipCameraBone,EDGES,EDGES33,valid,angle,angle3,posture,
   bboxFromPose,expandedPersonBox,iou,overlapFraction,samePerson,poseAgreement,
   nms,wbf,filterObjects,CLASS_FACTORS,FLOOR_CLASSES,TABLETOP_CLASSES,WALL_MOUNTED_CLASSES,
