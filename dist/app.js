@@ -704,7 +704,9 @@ function refresh(force=false){
 
   const gEst=C.estimateGround(ps,detObjects,config,depthField);
   lastGroundInfo=gEst;
-  if(gEst){
+  if(depthCloud?.roomShell&&Number.isFinite(depthCloud.groundOffset)){
+    groundOffset=depthCloud.groundOffset;
+  }else if(gEst){
     groundOffset=mode==='camera'&&!frozen?groundOffset*.85+gEst.g*.15:gEst.g;
   }
 
@@ -757,7 +759,8 @@ function refresh(force=false){
     {...config,groundOffset,depthField:isLiveCam?null:depthField},
     liftRoom
   );
-  if(depthCloud?.roomShell&&mode!=='demo'){
+  const hdRoomSurface=Boolean(depthCloud?.roomShell&&$('depth-mode')?.value==='surface'&&$('toggle-hd-texture')?.checked!==false&&$('toggle-sampled-color')?.checked!==false&&!$('semantic-color')?.checked);
+  if(depthCloud?.roomShell&&mode!=='demo'&&!hdRoomSurface){
     const unknownObjs=Reconstruction.extractUnknownDepthObjects(depthCloud,semanticResult,items,depthCloud.roomShell,{...config,groundOffset});
     if(unknownObjs.length)items=[...items,...unknownObjs];
   }
@@ -2361,7 +2364,9 @@ function requestSemantic(frame,token){
 function rebuildDepth(){
   if(!depthField||!snapshot)return;
   const roomPeople=snapshot.roomEvidence?.people??people.tracks;
-  const roomConfig={...cfg(),width:snapshot.width,height:snapshot.height};
+  const lockedGround=mode==='camera'?0:clamp(groundOffset,-.55,.55);
+  groundOffset=lockedGround;
+  const roomConfig={...cfg(),width:snapshot.width,height:snapshot.height,groundOffset:lockedGround};
   calibrateRelativeDepth(roomPeople,roomConfig);
   C.denoiseDepthField(depthField);
   const imgData=snapshot._imageData||(snapshot._imageData=snapshot.getContext('2d').getImageData(0,0,snapshot.width,snapshot.height));
@@ -2379,6 +2384,7 @@ function rebuildDepth(){
     $('body-shape').checked?(snapshot.roomEvidence?snapshot.roomEvidence.mask:bodyMask):null,
     {...roomConfig,inferRoomPlanes:true,completeRoom:$('predicted').checked,personBoxes}
   );
+  depthCloud.groundOffset=lockedGround;
   const planeText=depthCloud.structuralPlanes.length
     ?depthCloud.structuralPlanes.map(p=>translateRegion(p.role||p.label)+': '+Math.round(p.inlierRatio*100)+'% phẳng').join(' · ')
     :'Đã làm mượt bề mặt cảnh';
@@ -2820,6 +2826,10 @@ globalThis.__spatialLab={
     mode,cameraKind,phoneRoom,phoneSeq,frozen,bgRoomBusy,roomLocked:twinStore.roomLocked,
     poseRateNum,poseLatency,objLatency,drawnPose:lastDrawnPose?{...lastDrawnPose}:null,
     roomSourceFrame:snapshot?.roomEvidence?.sourceFrame??null,
+    groundOffset,
+    cloudGroundOffset:depthCloud?.groundOffset??null,
+    camPitch:depthCloud?.camPitch??0,
+    roomBounds:depthCloud?.roomShell?.bounds??null,
     peopleCount:items.filter(x=>x.class==='person').length,
     observedPeopleCount:items.filter(x=>x.class==='person'&&!x.stale&&!x.predicting).length,
     itemCount:items.length,backend:workerBackend

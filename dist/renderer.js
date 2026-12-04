@@ -287,6 +287,7 @@ function webgl(T,OrbitControls,vp,onSelect,onStats){
     mats.object.opacity=opts.background?.45:.88;
     const ids=new Set(items.map(o=>o.id));
     for(const [id,r] of records)if(!ids.has(id)){disposeRecord(r);records.delete(id);}
+    const hdSurface=Boolean(roomTexture&&depthScene&&opts.depthMode==='surface'&&opts.hdTexture!==false&&opts.sampledColors!==false&&!opts.semanticColor);
 
     for(const o of items){
       let r=records.get(o.id);
@@ -366,8 +367,9 @@ function webgl(T,OrbitControls,vp,onSelect,onStats){
         r.label.tex.needsUpdate=true;r.label.text=text;
       }
       r.label.sprite.visible=opts.labels!==false&&(!(o.inferredSeat||o.inferredTable||o.unknownObject)||o.id===selection);
-      if(o.outlineOnly)r.shape.visible=false;
-      r.wire.visible=opts.wire||!!o.outlineOnly;
+      const hideRedundantSemantic=hdSurface&&Boolean(o.semanticSource)&&!o.inferredSeat&&!o.inferredTable&&o.class!=='person';
+      if(o.outlineOnly||hideRedundantSemantic)r.shape.visible=false;
+      r.wire.visible=opts.wire||!!o.outlineOnly||(hideRedundantSemantic&&o.id===selection);
       r.wire.scale.set(o.w+.08,o.h+.08,o.d+.08);
       const labelPad=o.class==='person'?.28:Math.min(.20,Math.max(.09,o.h*.16));
       r.targetWirePos=new T.Vector3(o.x,o.y+o.h/2,o.z);
@@ -429,7 +431,7 @@ function webgl(T,OrbitControls,vp,onSelect,onStats){
 
     // Only hard-clip to camera frustum when strictly in camera-only mode with room completion disabled.
     const cfg=opts.config;
-    if(viewMode==='camera'&&opts.predicted===false&&cfg){
+    if(viewMode==='camera'&&opts.predicted===false&&cfg&&Math.abs(depthScene?.camPitch||0)<.05){
       const tx=Math.tan(cfg.fov*Math.PI/360),ty=tx*cfg.height/cfg.width,cy=cfg.cameraHeight-(cfg.groundOffset||0);
       renderer.clippingPlanes=[
         new T.Plane(new T.Vector3(1,0,-tx).normalize(),0),
@@ -675,10 +677,11 @@ function webgl(T,OrbitControls,vp,onSelect,onStats){
   function cameraAligned(){
     const cfg=settings.config;if(!cfg)return;
     const cy=cfg.cameraHeight-(cfg.groundOffset||0);
+    const pitch=depthScene?.camPitch||0;
     camera.fov=2*Math.atan(Math.tan(cfg.fov*Math.PI/360)/Math.min(camera.aspect,cfg.width/cfg.height))*180/Math.PI;
     camera.updateProjectionMatrix();
     camera.position.set(0,cy,0);
-    controls.target.set(0,cy,-3.2);
+    controls.target.set(0,cy-3.2*Math.sin(pitch),-3.2*Math.cos(pitch));
     controls.update();
   }
   controls.addEventListener('start',()=>{viewMode='orbit';controls.autoRotate=false;renderer.clippingPlanes=[];});
@@ -746,8 +749,16 @@ function canvasRenderer(vp,onSelect,onStats){
 
   const project=([x,y,z])=>{
     if(viewMode==='camera'&&opts.config){
-      const cfg=opts.config,f=Math.min(W,H*cfg.width/cfg.height)/(2*Math.tan(cfg.fov*Math.PI/360))*zoom/78,depth=Math.max(.18,-z);
-      return[W/2+x*f/depth,H/2-(y-cfg.cameraHeight+(cfg.groundOffset||0))*f/depth,z];
+      const cfg=opts.config,cy=cfg.cameraHeight-(cfg.groundOffset||0);
+      const pitch=depthScene?.camPitch||0;
+      let dy=y-cy,rz=z;
+      if(Math.abs(pitch)>.01){
+        const cp=Math.cos(pitch),sp=Math.sin(pitch);
+        const ny=dy*cp-rz*sp,nz=dy*sp+rz*cp;
+        dy=ny;rz=nz;
+      }
+      const f=Math.min(W,H*cfg.width/cfg.height)/(2*Math.tan(cfg.fov*Math.PI/360))*zoom/78,depth=Math.max(.18,-rz);
+      return[W/2+x*f/depth,H/2-dy*f/depth,rz];
     }
     const zc=z+3.2;
     const rx=x*Math.cos(yaw)-zc*Math.sin(yaw),rz=x*Math.sin(yaw)+zc*Math.cos(yaw);

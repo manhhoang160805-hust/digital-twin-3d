@@ -945,10 +945,10 @@ function buildOcclusionAndRoom(cloud,occludedPerson,planes,cfg,droppedGap=null){
       if(Number.isFinite(zEst)&&zEst<-.5&&zEst>-14){backZ=Math.min(backZ,zEst);confirmed.backWall=true;}
     }else if(nx>.45){
       const xEst=(pl.offset-ny*cy-nz*(backZ*.5))/nx;
-      if(Number.isFinite(xEst)&&xEst<-.3&&xEst>-10){leftX=xEst;confirmed.leftWall=true;}
+      if(Number.isFinite(xEst)&&xEst<-.3&&xEst>-10){leftX=Math.min(leftX,xEst);confirmed.leftWall=true;}
     }else if(nx<-.45){
       const xEst=(pl.offset-ny*cy-nz*(backZ*.5))/nx;
-      if(Number.isFinite(xEst)&&xEst>.3&&xEst<10){rightX=xEst;confirmed.rightWall=true;}
+      if(Number.isFinite(xEst)&&xEst>.3&&xEst<10){rightX=Math.max(rightX,xEst);confirmed.rightWall=true;}
     }
   }
   ceilY=clamp(Math.max(ceilY,floorY+2.2),floorY+2.2,floorY+3.45);
@@ -1326,7 +1326,6 @@ function sceneGeometry(cloud,semantic,bodyMask,cfg){
       groups[i]=envelopeGroup(label)||ids[i]+10;
       if(label==='person'){hidden[i]=1;occludedPerson[i]=1;}
       else if(label==='sky')hidden[i]=1;
-      else if(cfg.completeRoom&&FG_FURNITURE_CUTOUT.has(label)){hidden[i]=1;occludedPerson[i]=1;}
     }
     if(bodyMask&&sample(bodyMask,u*(cfg.width-1),v*(cfg.height-1),cfg)>=0){
       hidden[i]=1;occludedPerson[i]=1;
@@ -1407,17 +1406,17 @@ function sceneGeometry(cloud,semantic,bodyMask,cfg){
     }
     // 1. Estimate global camera pitch tilt only on high-consensus structural planes so noisy video frames don't tilt people horizontally.
     let pitchEst=0;
-    if(floorPts.length>=90){
+    if(floorPts.length>=60){
       const rawFl=fitPlaneRansac(cloud,floorPts,.44,.062);
-      if(rawFl&&rawFl.ratio>=.62){
+      if(rawFl&&rawFl.ratio>=.60){
         const fn=rawFl.normal[1]<0?mul(rawFl.normal,-1):rawFl.normal;
-        if(fn[1]>.55)pitchEst=clamp(Math.atan2(fn[2],fn[1]),-.42,.42);
+        if(fn[1]>.52)pitchEst=clamp(Math.atan2(fn[2],fn[1]),-.14,.48);
       }
     }else if(wallPts.length>=100){
       const rawW=fitPlaneRansac(cloud,wallPts,.40,.056);
-      if(rawW&&rawW.ratio>=.62){
+      if(rawW&&rawW.ratio>=.65){
         const wn=rawW.normal[2]<0?mul(rawW.normal,-1):rawW.normal;
-        if(wn[2]>.72)pitchEst=clamp(Math.atan2(-wn[1],wn[2]),-.32,.32);
+        if(wn[2]>.75)pitchEst=clamp(Math.atan2(-wn[1],wn[2]),-.10,.28);
       }
     }
     if(Math.abs(pitchEst)>.05)rectifyCloudPitch(cloud,pitchEst,cfg);
@@ -1496,7 +1495,10 @@ function sceneGeometry(cloud,semantic,bodyMask,cfg){
   for(let n=0;n<cloud.indices.length;n+=3){
     const a=cloud.indices[n],b=cloud.indices[n+1],c=cloud.indices[n+2];
     if(hidden[a]||hidden[b]||hidden[c])continue;
-    if(semantic&&(groups[a]!==groups[b]||groups[b]!==groups[c]))continue;
+    if(semantic&&(groups[a]!==groups[b]||groups[b]!==groups[c])){
+      const anyStruct=(groups[a]>=1&&groups[a]<=3)||(groups[b]>=1&&groups[b]<=3)||(groups[c]>=1&&groups[c]<=3);
+      if(anyStruct)continue;
+    }
     const isStruct=groups[a]>=1&&groups[a]<=3;
     const pa=[cloud.positions[a*3],cloud.positions[a*3+1],cloud.positions[a*3+2]];
     const pb=[cloud.positions[b*3],cloud.positions[b*3+1],cloud.positions[b*3+2]];
@@ -2392,6 +2394,7 @@ function extractUnknownDepthObjects(cloud,semantic,existingItems,room,cfg){
   const fgMask=new Uint8Array(cloud.count);
 
   for(let i=0;i<cloud.count;i++){
+    if(cloud.hidden?.[i])continue;
     const px=cloud.positions[i*3],py=cloud.positions[i*3+1],pz=cloud.positions[i*3+2];
     if(!Number.isFinite(px)||!Number.isFinite(py)||!Number.isFinite(pz)||-pz<.35)continue;
     let lbl='';
@@ -2399,7 +2402,7 @@ function extractUnknownDepthObjects(cloud,semantic,existingItems,room,cfg){
       const sx=Math.min(semantic.width-1,Math.floor(cloud.uvs[i*2]*semantic.width));
       const sy=Math.min(semantic.height-1,Math.floor(cloud.uvs[i*2+1]*semantic.height));
       lbl=(semantic.labels[semantic.map[sy*semantic.width+sx]]||'').toLowerCase();
-      if(lbl==='person'||lbl==='sky'||lbl==='ceiling')continue;
+      if(lbl==='person'||lbl==='sky'||lbl==='ceiling'||WALL_ENVELOPE.has(lbl)||FLOOR_ENVELOPE.has(lbl))continue;
     }
     const uPx=cloud.uvs[i*2]*(cfg?.width||640),vPx=cloud.uvs[i*2+1]*(cfg?.height||480);
     if(people.some(p=>{
@@ -2413,12 +2416,7 @@ function extractUnknownDepthObjects(cloud,semantic,existingItems,room,cfg){
 
     const dFloor=py-B.floorY,dCeil=B.ceilY-py,dBack=pz-B.backZ,dLeft=px-B.leftX,dRight=B.rightX-px;
     const minWall=Math.min(dBack,dLeft,dRight);
-    const isRoomEnv=lbl&&(WALL_ENVELOPE.has(lbl)||FLOOR_ENVELOPE.has(lbl));
-    if(isRoomEnv){
-      if(dFloor>.22&&dCeil>.22&&minWall>.24)fgMask[i]=1;
-    }else{
-      if(dFloor>.11&&dCeil>.14&&minWall>.13)fgMask[i]=1;
-    }
+    if(dFloor>.11&&dCeil>.14&&minWall>.13)fgMask[i]=1;
   }
 
   const visited=new Uint8Array(cloud.count);
@@ -2470,7 +2468,7 @@ function extractUnknownDepthObjects(cloud,semantic,existingItems,room,cfg){
     const p10=arr=>arr[Math.floor(arr.length*.10)],p90=arr=>arr[Math.min(arr.length-1,Math.floor(arr.length*.90))];
     const x0=p10(xs),x1=p90(xs),y0=p10(ys),y1=p90(ys),z0=p10(zs),z1=p90(zs);
     let w=clamp(x1-x0,.08,2.20),h=clamp(y1-y0,.08,2.20),d=clamp(z1-z0,.08,2.20);
-    if(w*h*d<.0035||y1-y0<.08)continue;
+    if(w*h*d<.0035||y1-y0<.08||(w>1.65&&h>1.45))continue;
 
     let cx=(x0+x1)/2,cz=(z0+z1)/2,y=y0,supportedBy=null,shapeHint='box',name='Vật thể 3D',placement='trong không gian phòng';
     if(y0<=B.floorY+.34){

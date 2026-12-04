@@ -1576,6 +1576,72 @@
       assert(Math.abs(cloud.camPitch || 0) < 0.05, `Expected noisy floor pitch rejected (~0 rad), got ${(cloud.camPitch || 0).toFixed(3)}`);
     });
 
+    test('V26-05: sceneGeometry preserves static HD desks/chairs in depthMesh and clamps spurious upward wall pitch', () => {
+      const W = 24, H = 20, count = W * H;
+      const positions = new Float32Array(count * 3), colors = new Float32Array(count * 3).fill(0.55), uvs = new Float32Array(count * 2), depths = new Float32Array(count), map = new Uint16Array(count), indices = [];
+      const pitchUp = -0.35, cp = Math.cos(pitchUp), sp = Math.sin(pitchUp);
+      const cy = cfg.cameraHeight;
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+        const i = y * W + x;
+        uvs[i * 2] = x / (W - 1); uvs[i * 2 + 1] = y / (H - 1);
+        const wx = (uvs[i * 2] - 0.5) * 4.0;
+        const wy = 2.4 - uvs[i * 2 + 1] * 2.4;
+        const wz = -3.8;
+        const dy = wy - cy;
+        const py = cy + dy * cp - wz * sp;
+        const pz = dy * sp + wz * cp;
+        positions.set([wx, py, pz], i * 3);
+        depths[i] = Math.max(0.4, -pz);
+        if (x >= 10 && x <= 13 && y >= 6 && y <= 14) map[i] = 4; // person
+        else if (y >= 15 && x < 10) map[i] = 2; // desk
+        else if (y >= 15 && x >= 14) map[i] = 3; // chair
+        else map[i] = 0; // wall (wall-only fallback test)
+        if (x < W - 1 && y < H - 1) indices.push(i, i + 1, i + W, i + 1, i + W + 1, i + W);
+      }
+      const cloud = { count, width: W, height: H, positions, colors, uvs, depths, indices: Uint32Array.from(indices) };
+      R.sceneGeometry(cloud, { width: W, height: H, map, labels: ['wall', 'floor', 'desk', 'chair', 'person'] }, null, { ...cfg, completeRoom: true });
+      let furnShown = 0, personHidden = 0, personTotal = 0;
+      for (let i = 0; i < count; i++) {
+        if (map[i] === 2 || map[i] === 3) { if (!cloud.hidden[i]) furnShown++; }
+        if (map[i] === 4) { personTotal++; if (cloud.hidden[i]) personHidden++; }
+      }
+      assert(furnShown > 10, `Static desk/chair vertices must stay visible in HD depthMesh, got ${furnShown}`);
+      assert.equal(personHidden, personTotal, 'Dynamic person pixels must still be hidden & inpainted');
+      assert((cloud.camPitch || 0) >= -0.11, `Wall-only upward pitch must be clamped >= -0.11 rad, got ${(cloud.camPitch || 0).toFixed(3)}`);
+    });
+
+    test('V26-06: extractUnknownDepthObjects ignores slanted WALL_ENVELOPE & sceneGeometry preserves oblique left wall extent', () => {
+      const W = 28, H = 20, count = W * H;
+      const positions = new Float32Array(count * 3), colors = new Float32Array(count * 3).fill(0.65), uvs = new Float32Array(count * 2), depths = new Float32Array(count), map = new Uint16Array(count), indices = [];
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+        const i = y * W + x, u = x / (W - 1), v = y / (H - 1);
+        uvs[i * 2] = u; uvs[i * 2 + 1] = v;
+        let px, py, pz;
+        if (x < 10) {
+          // Oblique left wall from X=-0.8m near front to X=-2.6m at back
+          const frac = x / 9;
+          px = -2.6 + (1 - frac) * 1.8;
+          pz = -4.2 + (1 - frac) * 2.2;
+          py = (1 - v) * 2.4;
+          map[i] = 0; // wall
+        } else {
+          px = ((x - 10) / (W - 11) - 0.1) * 3.0 - 0.6;
+          pz = -4.2;
+          py = (1 - v) * 2.4;
+          map[i] = 0; // wall
+        }
+        positions.set([px, py, pz], i * 3);
+        depths[i] = Math.max(0.4, -pz);
+        if (x < W - 1 && y < H - 1) indices.push(i, i + 1, i + W, i + 1, i + W + 1, i + W);
+      }
+      const cloud = { count, width: W, height: H, positions, colors, uvs, depths, indices: Uint32Array.from(indices) };
+      const sem = { width: W, height: H, map, labels: ['wall'] };
+      R.sceneGeometry(cloud, sem, null, { ...cfg, completeRoom: true });
+      assert(cloud.roomShell.bounds.leftX <= -2.2, `Oblique left wall should keep observed leftX <= -2.2, got ${cloud.roomShell.bounds.leftX.toFixed(2)}`);
+      const unknown = R.extractUnknownDepthObjects(cloud, sem, [], cloud.roomShell, cfg);
+      assert.equal(unknown.length, 0, `Slanted WALL_ENVELOPE must never spawn giant unknown_obj cubes, got ${unknown.length}`);
+    });
+
     // Render report
     const passed = results.filter(r => r.pass).length;
     const failed = results.length - passed;
