@@ -58,7 +58,7 @@
 .twin-auto-chip{display:inline-flex;align-items:center;gap:6px;padding:8px 11px;border-radius:7px;border:1px solid #364b2f;background:#182417;color:#cce8a9;font-size:11px;cursor:pointer;user-select:none}
 .twin-auto-chip input{accent-color:var(--green);margin:0}
 .twin-panel{margin-top:18px}
-.twin-kpis{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border-bottom:1px solid var(--border);background:#10161d}
+.twin-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border-bottom:1px solid var(--border);background:#10161d}
 .twin-kpis>div{padding:11px 14px;border-right:1px solid var(--border)}
 .twin-kpis>div:last-child{border-right:0}
 .twin-kpis small{display:block;font-size:8px;letter-spacing:.8px;color:#7d919e}

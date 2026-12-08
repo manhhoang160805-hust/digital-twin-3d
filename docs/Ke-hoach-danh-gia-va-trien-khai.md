@@ -1,5 +1,44 @@
 # Spatial Lab | Đánh giá và triển khai bản sao số phòng từ camera
 
+## Kết quả chạy ngày 07/12/2026
+
+Trên máy này, sáu ảnh phòng cho đúng số người sau khi ghép kết quả nhận diện. Với video, tuổi của người và tuổi của nền có thể chênh nhau nhiều giây. Một lần quét clip 1 lấy nền tại giây 13,67 nhưng hoàn tất sau khoảng 12,3 giây theo đồng hồ ứng dụng. Trong bản dựng đó, thuật toán chỉ khớp được sàn và tường sau, đồng thời nội suy 4.363 ô khuất. Ba khung trích tại 5%, 50% và 95% thời lượng clip này cho thấy camera quay sang các phía khác nhau của lớp học. Đây là lý do cần kiểm tra góc máy trước khi áp tọa độ của nền cũ lên người mới.
+
+### Đối chiếu với tài liệu
+
+- Digital Twin Consortium định nghĩa bản sao số theo thực thể vật lý, tần suất đồng bộ và độ trung thực cần cho mục đích sử dụng. MIT News mô tả một hệ dùng dữ liệu cảm biến để cập nhật mô hình của từng thiết bị. Với phòng này, ba câu hỏi kiểm chứng được là người cuối cùng được thấy khi nào, vật ở đâu so với mốc sàn và lần quan sát nào xác nhận vị trí đó. [Digital Twin Consortium](https://www.digitaltwinconsortium.org/2020/12/digital-twin-consortium-defines-digital-twin/) · [MIT News](https://news.mit.edu/2021/creating-digital-twins-scale-0614)
+- Đồ án Lê Thanh Nam mô tả kiến trúc giám sát gồm Ditto, thu thập dữ liệu và lưu chuỗi thời gian. Bản thảo Measurement về thiết bị xử lý không khí phân biệt giá trị cảm biến, giám sát trực tiếp và dữ liệu lịch sử. Điểm áp dụng được ở đây là truy nguyên một quan sát qua các đầu ra. Server hiện gắn thời điểm nhận khung trước khi chờ suy luận. API Ditto, bản tin chờ gửi và dòng InfluxDB cùng dùng mốc đó. Phép thử dùng đầu ra cục bộ, các dịch vụ MQTT/InfluxDB bên ngoài tắt. [Đồ án, tr. PDF 52, 62](../tai-lieu-va-anh/Lê%20Thanh%20Nam_ĐATN(3)%20(1).pdf) · [Bản thảo, tr. PDF 12–14](../tai-lieu-va-anh/MEAS-D-25-16728_R1_reviewer.pdf)
+- Depth Anything V2 có mô hình độ sâu tương đối và các biến thể metric riêng. Đường dựng phòng hiện dùng bản tương đối. Phép chiếu homography trong ứng dụng cho tọa độ mét trên **mặt sàn đã đo**, với chân đủ rõ trong vùng mốc. Các ảnh chụp màn hình cận mặt trong thư mục tài liệu cho thấy phần chân ngoài khung. Các ảnh đó giúp nhận diện ca khó nhưng thiếu số đo đối chứng. [Depth Anything V2, NeurIPS 2024](https://depth-anything-v2.github.io/) · [OpenCV về homography](https://docs.opencv.org/4.x/d9/dab/tutorial_homography.html)
+
+### Phép đo trên dữ liệu đi kèm
+
+Mã nền Git `b3a47f8` cùng các thay đổi đang phát triển trong thư mục làm việc. Trình duyệt Edge, chất lượng Cân bằng, pose WASM, YOLO26n-seg trên CPU. Máy có RTX 2050 4 GB nhưng PyTorch cài sẵn là bản CPU. Trọng số dùng trong phép thử có SHA-256 `361fbfabab285c3237700b6bb91d7ecfa602cd945fffda8dbe1242829b71e73f`.
+
+| Phép thử | Dữ liệu và kết quả |
+|---|---|
+| Đếm bằng detector thô | Sáu ảnh, đối chiếu số người nhìn thấy. 640 px đúng 4/6, 480 px đúng 3/6, cả hai có MAE 0,67 người/ảnh ở ngưỡng 0,18. Với ảnh lớp học, giá trị lần lượt là 8 và 7 so với 5 người nhìn thấy. |
+| Thời gian detector | Cùng 42 ảnh JPEG đầu vào cho mỗi kích thước, gồm 6 ảnh trên và 12 khung cách đều trên mỗi MP4. Một lượt sau làm nóng cho median/P95 là 69/101 ms ở 640 px, 62/177 ms ở 480 px. Giữ cấu hình server 640 px. Số liệu này chỉ tính bước suy luận và xử lý kết quả của backend. |
+| Đếm sau ghép trên giao diện | Phòng họp 4, phòng khách 3, bàn làm việc 1, lớp học 5, CCTV 3, phòng chờ 3. Cả sáu khớp với ảnh ở cả hai lượt trước/sau tối ưu BodyPix. |
+| Tối ưu ảnh tĩnh | Với BodyPix bật và tắt tự dựng nền, dùng lại pose của chính ảnh đã chụp. Trên sáu ảnh, số yêu cầu pose giảm 12 → 6. Median thời gian từ chọn ảnh đến báo hoàn tất trên năm ảnh sau ảnh đầu là 1.868 → 947 ms. Ảnh đầu gồm thời gian nạp mô hình và mất 20,1 → 21,6 giây. Mỗi cấu hình chạy một lượt theo cùng thứ tự. |
+| Video qua giao diện | P95 từ lấy ảnh trong ứng dụng đến gửi lệnh vẽ pose lần lượt là 396 ms (65 mẫu), 553 ms (10), 368 ms (10) trên clip 1/2/3. P95 lấy mẫu thứ `ceil(0,95 × N)` sau sắp xếp. Chỉ bật quét nền ở clip 1 trong lượt này. Đây là các đoạn phát ngắn, có khởi động mô hình, chưa đạt mục tiêu trong kế hoạch bên dưới. |
+| Mất tín hiệu và tua lại | Khi dừng clip, tuổi khung tăng, giao diện hiển thị “chờ khung nguồn mới” và số người chuyển sang “—”. Trong cửa sổ so sánh 1,3 giây sau khi xử lý nốt lượt đang chạy, không có lượt pose hoặc vật thể mới. Tua lại mở được. Kiểm thử riêng bảo vệ chuỗi có người → trống → mất dữ liệu. |
+| Dịch camera và vật | 54 chuỗi JPEG tạo từ sáu ảnh với các phép dịch, tăng sáng và che cục bộ. Phát hiện 36/36 chuỗi dịch kéo dài, 0/18 báo nhầm trên ba điều kiện đối chứng. Test bàn ghế xác nhận ba quan sát khác khung ở vị trí mới mới cập nhật cùng ID nội thất. Khi camera mất ID của vật, phiên này chưa đủ bằng chứng nối hai vị trí. |
+
+### Chạy và đối chứng trên chính căn phòng
+
+Bộ hồi quy đạt 59/59 kiểm thử Node, 79/79 kiểm thử trên Edge và 9/9 kiểm thử giao thức Python. Worker thế hệ trước trong bài kiểm tra riêng cũng chạy đủ 20 lượt trên ảnh bàn làm việc. Số tensor ở lượt thứ 5 và lượt thứ 20 lần lượt là 593 và 896. Phép thử này có nạp mô hình dự phòng theo nhu cầu, nên cần một lượt chạy dài sau khi nạp đủ mô hình để đánh giá bộ nhớ.
+
+Trong phép thử đổi góc khi đang dựng nền, tua clip 1 tới giây 35 khiến ứng dụng loại lượt quét trước khi khóa. Ở clip 2 với camera cố định, ứng dụng khóa được 4/5 mặt sau 3,4 giây kể từ khung nguồn của nền. Sàn, trần và hai tường bên khớp tiêu chí của thuật toán. Có 2.485 ô nội suy. Chỉ số khớp mặt và thời điểm lấy ảnh nền hiện có ngay trên giao diện. Phần nền chỉ dùng bằng chứng của chính khung quét.
+
+Có thể [mở thẳng clip 2 với cấu hình đã thử](http://127.0.0.1:8765/index.html?sample=clip-2). Liên kết này chọn YOLO khi phát hiện backend cùng máy. Trang gốc vẫn có các điều khiển cho webcam, điện thoại, ảnh và video.
+
+1. Mở studio tại [localhost](http://127.0.0.1:8765/index.html). Chọn **Dùng YOLO server**, **Cân bằng**, **Tự khóa phòng 3D ngầm**. Dùng clip 2 để thử góc cố định và clip 1 để thử đổi góc. Muốn đối chứng thời điểm từng người được nhận diện, giữ cả chỉ số tuổi khung pose, số thứ tự khung và thời gian trong video khi xuất JSON.
+2. Cố định webcam rồi mở **Đo vị trí người trên sàn**. Đo chiều ngang và chiều sâu của một hình chữ nhật trên sàn. Chọn bốn góc theo thứ tự giao diện và tâm thực. Dùng **Chọn điểm kiểm tra** cho các mốc đo độc lập gần, xa, trái, phải. Xem sai lệch cm và pixel ở từng mốc. Tách sai số chiếu mốc khỏi sai số định vị người bằng cách cho người đứng tại các mốc có mắt cá nhìn rõ.
+3. Để kiểm chứng đếm và giữ ID, quay lại cùng phòng ở các tình huống đi cắt nhau, khuất sau bàn và ra khỏi khung. Chấm theo thời gian nguồn. Bộ mẫu hiện chưa có nhãn ID theo từng khung hay tọa độ sàn đối chứng. Các mục tiêu IDF1 và cm ở phần dưới vẫn cần phép đo này.
+4. Tái lập phép so sánh detector bằng `python tests/perception-replay.py --sizes 640 480` trong môi trường có các phụ thuộc của local-server. Chạy `node --test tests/*.test.cjs`, `python tests/room-drift-replay.py`, `python tests/test_local_server.py` và mở [bộ hồi quy trình duyệt](http://127.0.0.1:8765/test-suite.html). Sau khi tắt server trên máy đã thử, có thể mở lại từ thư mục dự án bằng PowerShell với `& 'C:/app_hust/Spatial-Lab-V10/.venv/Scripts/python.exe' -B local-server/app.py`.
+
+## Khảo sát ban đầu và kế hoạch nghiệm thu
+
 **Ngày khảo sát 28/11/2026.** Mục tiêu của bản đầu là một webcam RGB cố định, một phòng, 0–5 người, có cảnh ngồi sau bàn và người ở xa. Cần trả lời được ba câu hỏi trên cùng một khung hình. Có bao nhiêu người nhìn thấy? Họ đang ở đâu so với bàn và nhau? Trạng thái đang hiển thị cũ bao nhiêu mili giây? Các ngưỡng và thời lượng dưới đây là đề xuất để nhóm nghiệm thu. Chưa có số đo độ chính xác hoặc độ trễ webcam thực.
 
 ## 1. Hiện trạng và chỗ cần can thiệp

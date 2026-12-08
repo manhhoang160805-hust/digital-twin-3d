@@ -9,6 +9,19 @@ function image(x,z){
   return [.5+.8*(x-1)/axial,.5+1.1*(1.4*Math.cos(angle)-d*Math.sin(angle))/axial];
 }
 const corners=[[0,0],[2,0],[2,3],[0,3]].map(([x,z])=>image(x,z));
+test('held-out landmarks report errors in original pixels and surveyed metres',async()=>{
+  const {fitFloor,checkFloorLandmark}=await api,model=fitFloor(corners,2,3);
+  for(const z of [.3,1.2,2.6]){
+    const [u,v]=image(.75,z),[u2,v2]=image(.95,z);
+    const exact=checkFloorLandmark(model,.75,z,u,v,1280,720);
+    assert.ok(exact.errorM<1e-8&&exact.errorPx<1e-8);
+    const offset=checkFloorLandmark(model,.75,z,u2,v2,1280,720);
+    assert.ok(Math.abs(offset.errorM-.2)<1e-8);
+    assert.ok(Math.abs(offset.errorPx-Math.hypot(1280*(u-u2),720*(v-v2)))<1e-8);
+  }
+  assert.equal(checkFloorLandmark(model,3,1,.5,.5,1280,720),null);
+  assert.equal(checkFloorLandmark(model,1,1,0,0,1280,720),null);
+});
 test('recovers independent interior floor points and preserves row order under perspective',async()=>{
   const {fitFloor,projectFloor}=await api,model=fitFloor(corners,2,3);
   for(const x of [.2,.8,1.5])for(const z of [.15,1.5,2.9]){

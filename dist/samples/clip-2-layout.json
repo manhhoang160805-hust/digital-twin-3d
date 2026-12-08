@@ -1,0 +1,43 @@
+{
+  "imageSize": [640, 360],
+  "vanishingX": [-384, 94],
+  "vanishingZ": [734, 188],
+  "ceilingCornerUV": [334, 25],
+  "priors": {"cameraHeight": 1.65, "ceilingHeight": 3.8, "deskHeight": 0.74, "screenTop": 1.22},
+  "banks": [
+    {"name":"A","panels":[
+      {"edge":[-24,215,19,231],"partial":true,"seatU":80},
+      {"edge":[24,235,98,262],"seatU":140},
+      {"edge":[109,266,231,306],"seatU":322,"blueBack":true}
+    ]},
+    {"name":"B","panels":[
+      {"edge":[35,176,65,182]},
+      {"edge":[72,184,104,190]},
+      {"edge":[154,205,198,214]},
+      {"edge":[201,210,255,221]},
+      {"edge":[282,228,352,244]},
+      {"edge":[372,245,470,267],"seatU":488}
+    ]},
+    {"name":"C","panels":[
+      {"edge":[170,184,199,189]},
+      {"edge":[204,188,240,194]},
+      {"edge":[329,209,382,220]},
+      {"edge":[396,215,469,229]},
+      {"edge":[493,241,555,253],"seatU":583,"blueBack":true}
+    ]},
+    {"name":"D","panels":[
+      {"edge":[249,187,279,193]},
+      {"edge":[281,192,320,198]},
+      {"edge":[472,226,520,233]},
+      {"edge":[543,231,612,241]}
+    ]}
+  ],
+  "windows":[
+    {"id":"W1","corners":[[154,69],[312,104],[296,203],[145,183]],"curtain":true},
+    {"id":"W2","corners":[[162,-19],[309,33],[302,65],[161,21]],"curtain":false},
+    {"id":"W3","corners":[[-62,20],[30,39],[6,193],[-62,178]],"curtain":true}
+  ],
+  "clock":{"center":[568,123],"widthPx":52},
+  "fans":[{"id":"F1","wall":"left","center":[115,59],"widthPx":49},{"id":"F2","wall":"back","center":[396,107],"widthPx":33}],
+  "ceilingFan":[509,8]
+}

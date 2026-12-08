@@ -2,6 +2,56 @@
 
 Thiết kế đề xuất ngày 03/12/2026 cho Spatial Lab. Bản nghiệm thu đầu dùng một camera RGB cố định, một phòng, 0–5 người và một điện thoại để xem. Phạm vi của bản này gồm hình học kiến trúc đơn giản theo mét, một số đồ nội thất đã đo và hình người cập nhật theo quan sát. Lịch và ngưỡng dưới đây là mục tiêu kỹ thuật. Kết quả trên phòng thật cần đo riêng.
 
+## Phòng thể tích từ video phòng máy · bản ngày 08/12/2026
+
+Mở [phòng máy trên máy chủ cục bộ](http://127.0.0.1:8765/index.html?sample=clip-2). Ứng dụng khởi động ở **Phối cảnh**. Kéo để xoay quanh phòng, dùng **Từ trên** để xem lối đi giữa các dãy, hoặc **Góc camera** để đối chiếu với video. Chọn một màn hình trong danh sách để đọc tâm, kích thước, độ sâu và bàn đỡ. **Đo từ vật này** đo khoảng cách giữa hai tâm. JSON chứa hệ tọa độ, các bộ phận và quan hệ người–ghế–bàn. PLY chứa các mặt tam giác và hỗ trợ xuất riêng vật đang chọn.
+
+1. **Dựng phòng trước.** Với clip 2, tệp `dist/samples/clip-2-layout.json` lưu hai điểm tụ, góc trần, mép 18 màn hình và các mốc cửa, quạt, đồng hồ được đánh dấu trên ảnh 640 × 360. Hai hướng phòng được giả định vuông góc. Các tia đi qua mép vật được giao với mặt phẳng của từng dãy để dựng bàn, màn hình và ghế trong cùng hệ tọa độ. Màn hình có vỏ trước, vỏ sau và đế tiếp xúc mặt bàn. Phòng có 4 dãy, 10 bàn, 18 trạm máy và 18 vị trí ghế theo mô hình. Một phần ghế và hai vách ngoài góc quay được suy ra để khép kín căn phòng.
+2. **Đặt người sau.** YOLO cung cấp vùng người theo từng khung. Vị trí đầu lấy từ khớp hoặc phần trên của đường viền. Thuật toán ghép đồng thời các vị trí người với các ghế dựa trên sai lệch khi chiếu ngược lên ảnh và chiều cao thân có thể ngồi. Khi người đứng, hệ thống dùng giao điểm chân–sàn nếu thấy cổ chân, hoặc tìm vị trí trên sàn trống phù hợp với bề rộng và chiều cao biểu kiến. Khi thiếu căn cứ để xác định điểm tựa, người đó được ghi vào danh sách chưa định vị. Các chi bị bàn che vẫn là tư thế ước lượng.
+3. **Đổi phòng.** Khi mở nguồn khác, ứng dụng dùng độ sâu trung vị trong vùng nhận diện, các mặt phẳng ước lượng của phòng và các vật quan sát được ở nguồn mới. Lượt kiểm thử đổi trực tiếp từ clip 2 sang clip 3 xác nhận sơ đồ trạm máy riêng của clip 2 được gỡ khỏi cảnh. Các vật của clip 3 chưa được đo đạc thực địa.
+
+| Kiểm tra trên clip 2 | Kết quả | Ý nghĩa |
+| --- | --- | --- |
+| Chiếu lại 34 đầu mút của 17 màn hình có đủ hai mép | RMS 0,69 px ở 640 × 360 | Khớp phối cảnh tại các mốc đã dùng để dựng. Màn hình bị cắt ở mép ảnh được loại khỏi phép kiểm tra. |
+| Thứ tự gần–xa tại tâm 17 màn hình so với Depth Anything V2 | 126/136 cặp cùng thứ tự, 10 cặp lệch | So sánh hai cách ước lượng trên cùng một ảnh. Cả hai đều có thể sai. |
+| Đếm người tại 14 thời điểm từ 00:00 đến 25:00 | 45 lượt người nhìn thấy qua 14 khung. Số người khớp kiểm đếm bằng mắt ở cả 14 khung. | Các mốc tính theo giây là 0, 1, 3, 6, 10, 15, 20, 30, 45, 120, 122, 360, 900 và 1500. Một người xuất hiện nhiều lần được tính một lượt trong mỗi khung. |
+| Vị trí và điểm tựa | Ba người ngồi tại cùng ba trạm qua cả 14 khung. Ở 02:00 và 02:02 có thêm một người đứng ở lối đi. Ở 25:00 có thêm một người lộ đầu và vai ngay trước ống kính, được ghi nhận là chưa định vị. | Đối chiếu trạng thái trên các khung đã xem. Cả 14 khung cùng một phòng, một số mốc đã dùng để sửa thuật toán. |
+| Cập nhật khi phát liên tục | Nhận 4 kết quả mới ở giây 10,223, 10,592, 10,959 và 11,337 trên đồng hồ video. | Khoảng 0,37 giây giữa hai quan sát trong đoạn thử ngắn trên máy này. Nhịp xử lý dài hạn chưa được đo bằng phép thử này. |
+
+Khi độ sáng hoặc số người tiền cảnh thay đổi mạnh, ứng dụng kiểm tra các mốc nền trước khi quyết định dựng phòng khác. Ở 14 khung trên, có từ 25 đến 37 mốc ảnh hỗ trợ căn chỉnh. Với khung cần căn chỉnh nhưng không khớp được, vùng người được giữ ở trạng thái chưa định vị. Màu áo lấy từ phần đường viền riêng của từng người và loại các pixel ở biên hoặc thuộc nhiều người. Các trạm có vị trí người hoặc tựa ghế nhìn thấy có cùng hướng cho mặt ghế, chân ghế và hình người.
+
+Tỷ lệ hiện dùng chiều cao camera 1,65 m, mặt bàn 0,74 m và trần 3,80 m giả định. Độ chính xác theo mét, chiều sâu các dãy và hình dạng phía sau camera cần số đo thật hoặc góc quay thứ hai để xác minh. Hướng nhìn, động tác tay và màu trang phục khi bị che có thể khác video. Tệp JSON đánh dấu tỷ lệ bằng `metric: false` và lưu nguồn ước lượng của từng vật.
+
+Phép dựng phối cảnh dựa trên nguyên lý đường tụ và mặt phẳng tham chiếu. Mô hình độ sâu đơn mắt cho thêm một phép đối chiếu thứ tự gần–xa. Với nhiều vị trí camera, các điểm chung giữa hai ảnh cho phép kiểm tra độ sâu bằng thị sai. [Single View Metrology, Oxford](https://robots.ox.ac.uk/~vgg/publications/2000/Criminisi00a/) · [Depth Anything V2](https://depth-anything-v2.github.io/) · [MIT News về tái dựng đa góc nhìn](https://news.mit.edu/2022/seeing-whole-from-some-parts-0617)
+
+Để kiểm tra lại toàn bộ chuỗi bằng trình duyệt có Playwright và máy chủ YOLO đang chạy, chạy `node tests/volume-playback.cjs http://127.0.0.1:8765`. Đối số tùy chọn tiếp theo là thư mục hiện có để ghi ảnh các góc nhìn, kết quả ở 14 thời điểm, mô hình PLY và JSON tại giây 122.
+
+## Chế độ đối chiếu bằng bề mặt ảnh và độ sâu
+
+Mở `/index.html?sample=clip-2` trên máy chủ Spatial Lab. **Góc camera** là góc đối chiếu với video. Tắt **Hiện người và vùng thay đổi** để kiểm tra riêng nền gồm cửa sổ, đồng hồ, dãy máy và mặt bàn. **Phối cảnh** cho thấy các bề mặt ở những độ sâu khác nhau và những khoảng trống phía sau vật che. Chọn một vùng trong danh sách và bật **Chỉ xem vùng đối tượng chọn** để xem hoặc xuất riêng vùng đó.
+
+Với clip dài khoảng 30 phút, quy trình lấy 64 khung trải đều theo thời gian, căn được 60 khung về góc đầu bằng điểm đặc trưng, luồng quang học và RANSAC. Sau khi loại vùng người bằng mặt nạ YOLO, màu nền tại mỗi pixel được lấy bằng trung vị của ít nhất ba quan sát. Có 94,59% diện tích ảnh thỏa điều kiện này. 13 vùng neo xuất hiện trong ít nhất nửa số khung đã căn. Một thiết bị có thể có nhiều vùng neo, ví dụ mặt màn hình và chân đế.
+
+Depth Anything V2 Small tạo độ sâu tương đối cho nền. Trên video đang phát, ứng dụng khớp các điểm của nền với khung mới, tách phần thay đổi và chiếu các pixel nhìn thấy vào cùng hệ tọa độ. Số người hiển thị trong danh sách đến từ bộ nhận diện. Một học sinh bị màn hình che vẫn có thể xuất hiện trong ảnh kết xuất khi bộ đếm bỏ sót em đó. [Depth Anything V2](https://github.com/DepthAnything/Depth-Anything-V2) · [Khái niệm tách nền của OpenCV](https://docs.opencv.org/4.x/d1/dc5/tutorial_background_subtraction.html)
+
+| Kiểm tra trên ảnh 640 × 360 | Đồng hồ | Khung cửa | Màn hình |
+| --- | ---: | ---: | ---: |
+| Độ lệch vị trí ảnh ở 10 s | 1 px | 0 px | 1 px |
+| Độ lệch vị trí ảnh ở 122 s | 0 px | 0 px | 1 px |
+
+Kết quả trên dùng đối sánh mẫu ảnh 32 × 32 pixel trong phạm vi ±12 pixel quanh mỗi mốc. Khoảng cách bàn ghế theo mét, vị trí chân học sinh và hình dạng mặt khuất vẫn cần số đo hoặc thêm góc quay cùng phòng.
+
+### Dựng lại các tệp của clip
+
+Chạy hai lệnh dưới đây từ thư mục dự án khi máy chủ đang phục vụ chính bản mã này. Lệnh Python dùng OpenCV và trọng số YOLO phân vùng. Lệnh Node dùng Playwright, Edge trên Windows và mô hình chiều sâu của ứng dụng. Có thể đặt biến môi trường `PLAYWRIGHT_CHANNEL` để chọn trình duyệt đã cài.
+
+```sh
+python local-server/prepare_room_plate.py dist/samples/clip-2.mp4 dist/samples/clip-2-room.png
+node local-server/prepare_room_depth.cjs http://127.0.0.1:8765
+```
+
+Lệnh đầu ghi nền RGBA và danh sách vùng neo. Lệnh sau kiểm tra ảnh mà máy chủ thực sự trả về, tính độ sâu và ghi dấu SHA-256 của nền vào danh sách. Nếu vừa dựng lại nền mà chưa lưu độ sâu, trình duyệt tính độ sâu khi mở clip. Với nguồn camera mới, ứng dụng quét lại nền tại nguồn trước khi hiển thị người.
+
 ## 1. Người dùng sẽ thấy gì?
 
 Điện thoại mở phòng ở góc của camera. Người dùng có thể xoay sang góc nhìn từ trên để biết người nào đang ở hàng bàn nào. Khi camera thấy một người đi vòng sau bàn, ID di chuyển liên tục, mặt bàn che phần chân trong góc nhìn tương ứng. Khi mất quan sát, giao diện cho biết lần cuối thấy người ở đâu và cách hiện tại bao lâu. Xoay mô hình sang phía sau ghế chỉ đổi góc quan sát của người xem. Nó không cung cấp thêm bằng chứng về người đang khuất.

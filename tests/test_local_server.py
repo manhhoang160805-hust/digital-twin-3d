@@ -64,6 +64,20 @@ class ServerProtocolTests(unittest.TestCase):
                 self.assertEqual(ws.receive_json()["model"],"injected-test-predictor")
         self.assertEqual(server.engine.reset_count,2)
 
+    def test_received_frame_keeps_one_timestamp_across_telemetry_outputs(self):
+        from twin_bridge import build_ditto_envelope, format_influx_line
+        with self.client.websocket_connect("ws://localhost:8765/api/twin/live?token="+self.token(),headers=HEADERS) as ws:
+            ws.send_bytes(self.image())
+            result=ws.receive_json()
+        ns=int(result["server_received_at_ns"])
+        self.assertGreater(ns,0)
+        emitted=self.client.get("/api/twin/ditto").json()
+        self.assertEqual(emitted,build_ditto_envelope(result))
+        properties=emitted["value"]["perception"]["properties"]
+        self.assertEqual(properties["timestampSource"],"server-receive")
+        self.assertTrue(properties["timestamp"].endswith(f".{ns % 1_000_000_000:09d}Z"))
+        self.assertEqual(format_influx_line(result).split()[-1],str(ns))
+
     def test_cross_origin_cannot_create_session(self):
         r=self.client.post("/api/session",headers={"Origin":"https://other.example","X-Spatial-Lab":"1"})
         self.assertEqual(r.status_code,403)

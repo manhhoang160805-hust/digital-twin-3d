@@ -4,6 +4,18 @@
 const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
 const round=(v,d=3)=>{const m=10**d;return Number.isFinite(v)?Math.round(v*m)/m:0;};
 
+// Monotonic time at which the application first sampled this source frame.
+class SourceFrameClock{
+  constructor(){this.frame=null;}
+  sample(sourceFrame,nowMs,mediaTimeS=null){
+    if(sourceFrame==null)return null;
+    if(this.frame?.sourceFrame!==sourceFrame){
+      this.frame={sourceFrame,observedAtMs:nowMs,mediaTimeS};
+    }
+    return this.frame;
+  }
+}
+
 // Contact-Aware 3D World Grounding (inspired by WHAM CVPR 2024):
 // Prevents monocular depth "breathing" when a person sits stably on a chair or stands with stationary feet.
 class ContactAnchor{
@@ -237,14 +249,12 @@ class CameraDriftDetector{
         sceneCut=true;
       }
     }
-    if(sceneCut){
-      this.streak=2;
-    }else if(score>=.135||(score>.035&&this.hasSmallShift(rgba,width,height,cur,meanShift))){
+    if(score>=.135||(score>.035&&this.hasSmallShift(rgba,width,height,cur,meanShift))){
       this.streak++;
     }else{
       this.streak=Math.max(0,this.streak-1);
     }
-    return {drift:score,recalibrate:sceneCut||this.streak>=2,sceneCut,panDx,panDy,motionKind};
+    return {drift:score,recalibrate:this.streak>=2,sceneCut:sceneCut&&this.streak>=2,panDx,panDy,motionKind};
   }
 }
 
@@ -269,13 +279,14 @@ class MetrologicalProfiler{
     for(const p of peopleItems){
       activeIds.add(p.id);
       const quiet=(p.viewpoint?.motionState||'')==='Tĩnh / ổn định';
+      if(!quiet||p.poseHeld||p.proxy||p.predicting||p.stale){this.prevJoints.delete(p.id);continue;}
       const prev=this.prevJoints.get(p.id);
       const anchor=p.points?.[5]?.world&&p.points?.[6]?.world
         ?[(p.points[5].world[0]+p.points[6].world[0])/2,(p.points[5].world[1]+p.points[6].world[1])/2,(p.points[5].world[2]+p.points[6].world[2])/2]
         :[p.x,p.y+p.h*.7,p.z];
-      if(quiet&&prev){
+      if(prev){
         const dMm=Math.hypot(anchor[0]-prev[0],anchor[1]-prev[1],anchor[2]-prev[2])*1000;
-        if(dMm<120){
+        if(Number.isFinite(dMm)){
           this.jitterDeltasMm.push(dMm);
           if(this.jitterDeltasMm.length>this.maxSamples)this.jitterDeltasMm.shift();
         }
@@ -302,7 +313,7 @@ class MetrologicalProfiler{
     const ci95=n>1?2*sd/Math.sqrt(n):0;
     const sorted=[...arr].sort((a,b)=>a-b);
     const p50=sorted[Math.floor((n-1)*.50)];
-    const p95=sorted[Math.floor((n-1)*.95)];
+    const p95=sorted[Math.ceil(n*.95)-1];
     return {n,mean:round(mean,1),sd:round(sd,1),ci95:round(ci95,2),p50:round(p50,1),p95:round(p95,1)};
   }
   summary(){
@@ -314,6 +325,8 @@ class MetrologicalProfiler{
     return {
       pose,object:obj,e2e,
       staticJitterMm:round(rmsMm,2),
+      staticDisplacement:{unit:'0.001 scene-unit',samples:jit.length,rms:jit.length?round(rmsMm,2):null,
+        stepsAtLeast120:jit.filter(d=>d>=120).length},
       idSwitches:this.idSwitches,
       idConsistencyPct:null, // Identity accuracy requires annotated tracks.
       idSwitchMethod:'centroid-proximity heuristic'
@@ -435,8 +448,7 @@ class TemporalCleanPlate{
 // across video frames so desks, chairs, monitors, and clocks stay solid in 3D without flickering.
 const STATIC_FURNITURE_CLASSES=new Set([
   'chair','bench','couch','dining table','desk','bed','cabinet','shelf','bookcase',
-  'tv','laptop','keyboard','mouse','potted plant','windowpane','door','screen','painting',
-  'clock','refrigerator','lamp','vase','box','partition'
+  'potted plant','windowpane','door','screen','painting','clock','refrigerator','lamp','partition'
 ]);
 function staticObjGroup(cls){
   if(cls==='dining table'||cls==='desk')return 'table';
@@ -466,19 +478,52 @@ class StaticObjectMap{
     this.nextId=1;
   }
   ingest(items,nowMs=Date.now()){
+    const matched=new Set();
     for(const o of items||[]){
       if(!o||o.class==='person'||o.semanticSource||o.inferredSeat||o.inferredTable||o.unknownObject||o.stale||o.persisted)continue;
-      if(!STATIC_FURNITURE_CLASSES.has(o.class))continue;
+      if(!this.accepts(o)||!Number.isFinite(o.seen)||!o.bbox)continue;
       if(!Number.isFinite(o.x)||!Number.isFinite(o.y)||!Number.isFinite(o.z))continue;
       const grp=staticObjGroup(o.class);
       const rad=staticMergeRadius(grp);
       let best=null,bestD=rad;
       for(const e of this.entries){
-        if(e.group!==grp)continue;
+        if(e.group!==grp||matched.has(e)||root.CVCore.iou(o.bbox,e.bbox)<.38)continue;
         const d=Math.hypot(e.x-o.x,e.z-o.z);
         if(d<bestD){bestD=d;best=e;}
       }
+      if(!best&&o.id!=null){
+        const previous=this.entries.find(e=>e.hits>=3&&e.group===grp&&e.trackId===o.id&&!matched.has(e));
+        if(previous){
+          matched.add(previous);
+          const candidate=previous.move;
+          if(o.seen<=Math.max(previous.lastSeen,candidate?.seen??-Infinity))continue;
+          // Require image motion as well as a new room position. A noisy depth
+          // estimate at the same pixels is insufficient to relocate furniture.
+          if(root.CVCore.iou(o.bbox,previous.bbox)>=.38||Math.hypot(o.x-previous.x,o.z-previous.z)<rad*.4){
+            previous.move=null;
+            continue;
+          }
+          const consistent=candidate&&o.seen-candidate.seen<5500&&
+            root.CVCore.iou(o.bbox,candidate.bbox)>=.38&&Math.hypot(o.x-candidate.x,o.z-candidate.z)<rad;
+          const hits=consistent?candidate.hits+1:1;
+          previous.move={seen:o.seen,bbox:[...o.bbox],x:o.x,z:o.z,hits};
+          if(hits===3){
+            for(const key of ['x','y','z','w','h','d','yaw','wallSide','supportedBy','placement']){
+              previous[key]=o[key];
+            }
+            previous.bbox=[...o.bbox];previous.depth=Math.max(.2,-o.z);
+            previous.lastSeen=o.seen;previous.move=null;
+          }
+          continue;
+        }
+      }
       if(best){
+        matched.add(best);
+        if(o.seen<=Math.max(best.lastSeen,best.move?.seen??-Infinity))continue;
+        best.lastSeen=o.seen;
+        best.trackId=o.id;
+        best.move=null;
+        if(best.hits>=3)continue;
         const a=best.hits<4?.30:.10;
         best.x+=(o.x-best.x)*a;
         best.y+=(o.y-best.y)*a;
@@ -501,10 +546,10 @@ class StaticObjectMap{
         if(o.supportedBy)best.supportedBy=o.supportedBy;
         if(o.placement)best.placement=o.placement;
         best.hits++;
-        best.lastSeen=nowMs;
       }else if(this.entries.length<this.maxObjects){
         this.entries.push({
           id:'M'+(this.nextId++),
+          trackId:o.id,
           class:o.class,
           group:grp,
           name:o.name||o.class,
@@ -521,23 +566,23 @@ class StaticObjectMap{
           placement:o.placement||'đặt trên sàn',
           depthMethod:'Bản đồ nội thất 3D tích lũy đa khung hình',
           hits:o.semanticSource?2:1,
-          firstSeen:nowMs,
-          lastSeen:nowMs
+          firstSeen:o.seen,
+          lastSeen:o.seen
         });
+        matched.add(this.entries[this.entries.length-1]);
       }
     }
     this.entries=this.entries.filter(e=>{
       const age=nowMs-e.lastSeen;
-      if(e.hits<2)return age<5500;
-      return age<this.ttlMs;
+      return e.hits>=3||age<5500;
     });
   }
+  accepts(o){return STATIC_FURNITURE_CLASSES.has(o.class)&&!o.semanticSource;}
   getPersistedMissing(currentItems,nowMs=Date.now()){
     const curObjs=(currentItems||[]).filter(o=>o&&o.class!=='person'&&!o.inferredSeat&&!o.inferredTable&&!o.unknownObject);
     const out=[];
     for(const e of this.entries){
-      if(e.hits<2&&!e.semanticSource)continue;
-      if(nowMs-e.lastSeen>this.ttlMs)continue;
+      if(e.hits<3)continue;
       const rad=staticMergeRadius(e.group)*.95;
       const covered=curObjs.some(o=>staticObjGroup(o.class)===e.group&&Math.hypot(o.x-e.x,o.z-e.z)<rad);
       if(covered)continue;
@@ -550,7 +595,8 @@ class StaticObjectMap{
         sampledHex:e.sampledHex,
         wallSide:e.wallSide,supportedBy:e.supportedBy,placement:e.placement,
         depthMethod:e.depthMethod,
-        persisted:true,approximate:true,stale:false
+        lastObservedAtMs:e.lastSeen,
+        layoutPlaced:true,persisted:true,approximate:true,stale:false
       });
     }
     return out;
@@ -579,7 +625,7 @@ class TwinStateStore{
     this.events=[];
     this.history=[];
     this.sparklines=[]; // {t, people, poseMs, fps}
-    this.lastHistoryAt=0;
+    this.lastHistoryAt=-Infinity;
     this.contact.clear();
     this.drift.reset();
     this.profiler.clear();
@@ -587,6 +633,7 @@ class TwinStateStore{
     this.staticMap.clear();
     this.latestItems=[];
     this.latestGraph={nodes:[],edges:[]};
+    this.observation=null;
   }
 
   pushEvent(kind,message,at=new Date()){
@@ -603,12 +650,16 @@ class TwinStateStore{
   lockRoom(roomShell,occludedMesh,meta={}){
     if(!roomShell)return;
     const wasLocked=this.roomLocked;
+    this.staticMap.clear();
     this.roomLocked=true;
     this.roomAttributes={
       bounds:{...roomShell.bounds},
       confirmed:{...(roomShell.confirmed||{})},
       inpaintedCells:occludedMesh?.inpaintedCells||0,
       calibratedAt:new Date().toISOString(),
+      observedAt:meta.observedAt??null,
+      sourceFrame:meta.sourceFrame??null,
+      mediaTimeS:meta.mediaTimeS??null,
       source:meta.source||'auto-camera'
     };
     const b=roomShell.bounds;
@@ -646,18 +697,19 @@ class TwinStateStore{
     }
   }
 
-  updateFrame(items,sceneGraph,nowMs,{live=false,poseMs=0,poseRate=0}={}){
+  updateFrame(items,sceneGraph,nowMs,{live=false,poseMs=0,poseRate=0,observation=null}={}){
     this.revision++;
     this.latestItems=items;
     this.latestGraph=sceneGraph||{nodes:[],edges:[]};
+    this.observation=observation;
     const people=items.filter(o=>o.class==='person');
 
-    if(live){
+    if(live&&observation?.occupancyAvailable!==false){
       this.detectSemanticTransitions(items,this.latestGraph,nowMs);
     }
 
     // Record compact telemetry & 20s Time-Machine snapshot at ~8 Hz
-    if(nowMs-this.lastHistoryAt>=125||!this.history.length){
+    if(nowMs-this.lastHistoryAt>=125){
       this.lastHistoryAt=nowMs;
       this.sparklines.push({
         t:nowMs,
@@ -667,15 +719,16 @@ class TwinStateStore{
       });
       if(this.sparklines.length>120)this.sparklines.shift();
 
-      if(live&&items.length){
+      if(live){
         this.history.push({
           t:nowMs,
           iso:new Date().toISOString(),
+          observation,
           items:items.map(cloneReplayItem),
           edges:(this.latestGraph.edges||[]).map(e=>({...e,fromPos:e.fromPos?[...e.fromPos]:null,toPos:e.toPos?[...e.toPos]:null}))
         });
         // Prune frames older than 24 seconds or exceeding maxHistory
-        while(this.history.length>this.maxHistory||(this.history.length>2&&nowMs-this.history[0].t>24000)){
+        while(this.history.length>this.maxHistory||(this.history.length>1&&nowMs-this.history[0].t>24000)){
           this.history.shift();
         }
       }
@@ -696,13 +749,18 @@ class TwinStateStore{
 
       let st=this.personStates.get(p.id);
       if(!st){
+        if(p.poseHeld||p.stale||p.predicting)continue;
         st={support:sup,candSupport:sup,votes:2,seat:seatEdge?.to||null,use:useEdge?.to||null,useSeenAt:curUse?nowMs:0,useRel:useEdge?.relation||null,wave:false,seenAt:nowMs};
+        st.lastPoseAt=p.seen;
         this.personStates.set(p.id,st);
         const facing=p.viewpoint?.facing?` · ${p.viewpoint.facing}`:'';
         this.pushEvent('person',`${p.id} xuất hiện trong không gian (${p.posture?.label||'Đang nhận diện'}${facing})`);
         continue;
       }
       st.seenAt=nowMs;
+      if(p.poseHeld||p.stale||p.predicting)continue;
+      if(Number.isFinite(p.seen)&&p.seen===st.lastPoseAt)continue;
+      st.lastPoseAt=p.seen;
       if(sup!=='unknown'){
         if(st.candSupport===sup)st.votes++;
         else{st.candSupport=sup;st.votes=1;}
@@ -766,11 +824,13 @@ class TwinStateStore{
           kinematics:{
             properties:{
               position:[round(p.x),round(p.y),round(p.z)],
+              positionUnit:'scene-unit',
+              floorPositionM:p.floorPositionM?{...p.floorPositionM}:null,
               dimensions:[round(p.w),round(p.h),round(p.d)],
-              bodyYaw:p.viewpoint?.bodyYaw??0,
-              headYaw:p.viewpoint?.headYaw??0,
-              headPitch:p.viewpoint?.headPitch??0,
-              status:p.predicting?'predicting':p.stale?'stale':'live'
+              bodyYaw:p.viewpoint?.bodyYaw??null,
+              headYaw:p.viewpoint?.headYaw??null,
+              headPitch:p.viewpoint?.headPitch??null,
+              status:p.predicting?'predicting':p.stale?'stale':p.poseHeld?'held-pose':p.proxy?'box-only':'live'
             }
           },
           posture:{
@@ -799,6 +859,8 @@ class TwinStateStore{
           spatial:{
             properties:{
               position:[round(o.x),round(o.y),round(o.z)],
+              positionUnit:'scene-unit',
+              lastObservedAtMs:o.lastObservedAtMs??o.seen??null,
               dimensions:[round(o.w),round(o.h),round(o.d)],
               yawDeg:Math.round((o.yaw||0)*180/Math.PI),
               supportedBy:o.supportedBy||null
@@ -821,11 +883,12 @@ class TwinStateStore{
       features:{
         occupancy:{
           properties:{
+            observation:this.observation,
             peopleCount:people.length,
-            observedPeopleCount:people.filter(p=>!p.stale&&!p.predicting).length,
+            observedPeopleCount:this.observation?.occupancyAvailable===false?null:people.filter(p=>!p.stale&&!p.predicting).length,
             heldPeopleCount:people.filter(p=>p.stale||p.predicting).length,
-            seatedCount:people.filter(p=>p.posture?.support==='sitting').length,
-            standingCount:people.filter(p=>p.posture?.support==='standing').length,
+            seatedCount:people.filter(p=>!p.proxy&&!p.poseHeld&&!p.stale&&!p.predicting&&p.posture?.support==='sitting').length,
+            standingCount:people.filter(p=>!p.proxy&&!p.poseHeld&&!p.stale&&!p.predicting&&p.posture?.support==='standing').length,
             objectCount:objs.length
           }
         },
@@ -859,9 +922,9 @@ class TwinStateStore{
       `- **Nguồn dữ liệu**: \`${meta.sourceMode||'camera'}\` · **Backend Pose**: \`${meta.poseBackend||'wasm'}\` · **Renderer**: \`${meta.rendererType||'WebGL'}\``,
       `- **Khung phòng 3D**: ${this.roomLocked?'Đã khóa nền':'Chưa khóa'} (${roomStr})`,
       '',
-      '## 1. Bảng Độ Trễ & Độ Không Đảm Bảo Đo (Type A, k = 2, 95% CI)',
+      '## 1. Độ trễ trên cửa sổ mẫu gần nhất',
       '',
-      '| Giai đoạn xử lý | Số mẫu (N) | Mean ± SD (ms) | 95% CI (k=2) | P50 (ms) | P95 (ms) |',
+      '| Giai đoạn xử lý | Số mẫu (N) | Mean ± SD (ms) | 2 × SD / √N (ms) | P50 (ms) | P95 (ms) |',
       '|---|---:|---:|---:|---:|---:|',
       row('Suy luận Người 3D (Pose Worker)',s.pose),
       row('Suy luận Vật thể (Object Worker)',s.object),
@@ -869,7 +932,7 @@ class TwinStateStore{
       '',
       '## 2. Độ Ổn Định Không Gian & Theo Dõi Bản Sao Số',
       '',
-      `- **RMS dịch chuyển điểm neo khi đứng yên**: ${s.staticJitterMm} phần nghìn đơn vị cảnh (tỷ lệ ước lượng)`,
+      `- **Dịch chuyển điểm neo giữa hai khung tĩnh** · RMS ${s.staticDisplacement.rms??'—'} phần nghìn đơn vị cảnh, ${s.staticDisplacement.samples} mẫu. Có ${s.staticDisplacement.stepsAtLeast120} bước từ 120 phần nghìn trở lên.`,
       `- **Số lần nghi đổi ID theo vị trí**: ${s.idSwitches}. Độ chính xác ID cần video có nhãn đối chiếu.`,
       `- **Tổng khung lịch sử tua lại (Edge Ring-Buffer)**: ${this.history.length} khung`,
       '',
@@ -918,6 +981,6 @@ function cloneReplayItem(o){
   };
 }
 
-root.TwinEngine={ContactAnchor,CameraDriftDetector,MetrologicalProfiler,TemporalCleanPlate,StaticObjectMap,TwinStateStore};
+root.TwinEngine={ContactAnchor,CameraDriftDetector,MetrologicalProfiler,TemporalCleanPlate,StaticObjectMap,TwinStateStore,SourceFrameClock};
 if(typeof module!=='undefined')module.exports=root.TwinEngine;
 })(typeof self!=='undefined'?self:globalThis);

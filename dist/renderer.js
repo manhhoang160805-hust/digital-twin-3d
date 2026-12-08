@@ -1,3 +1,5 @@
+import {createVolumeScene,createVolumeCanvas,volumeFrame} from './volume-render.js';
+
 const body=o=>o.landmarks||o.points;
 const boneEdges=o=>o.landmarks?CVCore.EDGES33.filter(([i,j])=>i>=11||j>=11):CVCore.EDGES;
 const inside=p=>p.score>=.45&&p.inFrame!==false;
@@ -147,6 +149,9 @@ function webgl(T,OrbitControls,vp,onSelect,onStats){
 
   let records=new Map(),data=[],selection=null,settings={},active=true,lastFrame=0,frames=0,fpsStart=performance.now();
   let depthScene=null,depthPoints=null,depthMesh=null,occludedMeshObj=null,roomShellMesh=null,roomShellEdges=null,archRoomGroup=null,planarProjMesh=null,linksGroup=null,linksKey='',cropKey='',viewMode='camera',roomTexture=null,cleanPlateTexture=null,hdMapActive=false;
+  const solidScene=createVolumeScene(T,scene);
+  const currentVolume=()=>settings.volumeRoom||depthScene?.volumeRoom;
+  let framedVolume=null;
   const LINK_COLORS={seat:0x74d9dd,work:0xc9f77a,use:0xffe27a,support:0xb7a1f5,gaze:0xff9b6a};
   const linkMats={
     seat:new T.LineBasicMaterial({color:LINK_COLORS.seat,transparent:true,opacity:.78}),
@@ -391,7 +396,22 @@ function webgl(T,OrbitControls,vp,onSelect,onStats){
   }
 
   function update(items,opts){
+    const enteringVolume=opts.depthMode==='volume'&&settings.depthMode!=='volume';
+    if(opts.depthMode==='volume'){
+      items=[];
+      opts={...opts,grid:false,background:false,showLinks:false};
+      if(enteringVolume)viewMode='volume-default';
+    }
+    if(opts.depthMode==='observed'){
+      opts={...opts,observations:items};
+      items=[];
+      opts={...opts,grid:false,background:false,showLinks:false};
+    }
     data=items;settings=opts;selection=opts.selected;
+    // The floor contact discs still locate people when live shadow passes are disabled.
+    renderer.shadowMap.enabled=opts.depthMode==='volume'||!opts.liveInterpolate;
+    const pixelRatio=Math.min(devicePixelRatio,opts.liveInterpolate?1:1.5);
+    if(renderer.getPixelRatio()!==pixelRatio)renderer.setPixelRatio(pixelRatio);
     mats.object.opacity=opts.background?.45:.88;
     const ids=new Set(items.map(o=>o.id));
     for(const [id,r] of records)if(!ids.has(id)){disposeRecord(r);records.delete(id);}
@@ -549,17 +569,25 @@ function webgl(T,OrbitControls,vp,onSelect,onStats){
       grid.position.y=0;
     }
     bgMesh.visible=Boolean(opts.background&&!(depthScene&&opts.depthMode!=='off'));
-    if(depthScene?.roomShell?.bounds){
-      const b=depthScene.roomShell.bounds;
+    const lightBounds=opts.depthMode==='volume'?currentVolume()?.bounds:depthScene?.roomShell?.bounds;
+    if(lightBounds){
+      const b=lightBounds;
       const cx=(b.leftX+b.rightX)/2,cz=(b.frontZ+b.backZ)/2;
-      light.position.set(cx-1.8,b.ceilY+4.8,cz+3.2);
+      const span=Math.max(3,b.rightX-b.leftX,b.frontZ-b.backZ);
+      if(opts.depthMode==='volume')light.position.set(cx-span*.42,b.ceilY+Math.max(4.8,span),cz+span*.56);
+      else light.position.set(cx-1.8,b.ceilY+4.8,cz+3.2);
       light.target.position.set(cx,b.floorY,cz);
       light.target.updateMatrixWorld();
+      const size=opts.depthMode==='volume'?Math.max(7.5,span*.84):7.5;
+      if(light.shadow.camera.right!==size){
+        Object.assign(light.shadow.camera,{left:-size,right:size,top:size,bottom:-size,far:Math.max(24,span*3)});
+        light.shadow.camera.updateProjectionMatrix();
+      }
     }
 
     // Only hard-clip to camera frustum when strictly in camera-only mode with room completion disabled.
     const cfg=opts.config;
-    if(viewMode==='camera'&&opts.predicted===false&&cfg&&Math.abs(depthScene?.camPitch||0)<.05){
+    if(opts.depthMode!=='volume'&&viewMode==='camera'&&opts.predicted===false&&cfg&&Math.abs(depthScene?.camPitch||0)<.05){
       const tx=Math.tan(cfg.fov*Math.PI/360),ty=tx*cfg.height/cfg.width,cy=cfg.cameraHeight-(cfg.groundOffset||0);
       renderer.clippingPlanes=[
         new T.Plane(new T.Vector3(1,0,-tx).normalize(),0),
@@ -571,6 +599,11 @@ function webgl(T,OrbitControls,vp,onSelect,onStats){
       renderer.clippingPlanes=[];
     }
     applyDepth();
+    solidScene.set(currentVolume(),opts.volumePeople,opts);
+    if(opts.depthMode==='volume'&&currentVolume()&&(enteringVolume||framedVolume!==currentVolume())){
+      framedVolume=currentVolume();view(viewMode);
+    }
+    if(opts.depthMode!=='volume')framedVolume=null;
     if(viewMode==='camera')cameraAligned();
   }
 
@@ -579,7 +612,9 @@ function webgl(T,OrbitControls,vp,onSelect,onStats){
     try{
       const w=source.videoWidth||source.naturalWidth||source.width,h=source.videoHeight||source.naturalHeight||source.height;
       if(!w||!h)return;
-      bgCanvas.height=Math.round(480*h/w);bgCtx.drawImage(source,0,0,480,bgCanvas.height);bgTexture.needsUpdate=true;
+      const height=Math.round(480*h/w);
+      if(bgCanvas.height!==height)bgCanvas.height=height;
+      bgCtx.drawImage(source,0,0,480,height);bgTexture.needsUpdate=true;
       const planeWidth=16*Math.tan(cfg.fov*Math.PI/360);
       bgMesh.scale.set(planeWidth,planeWidth*h/w,1);
       bgMesh.position.y=cfg.cameraHeight-(cfg.groundOffset||0);
@@ -587,7 +622,51 @@ function webgl(T,OrbitControls,vp,onSelect,onStats){
     }catch{}
   }
 
+  let observedRoomMesh=null,observedPeopleMesh=null,observedCamera=null;
+  function removeObserved(mesh){
+    if(mesh){scene.remove(mesh);mesh.geometry.dispose();mesh.material.map.dispose();mesh.material.dispose();}
+  }
+  function observedMesh(surface){
+    if(!surface?.indices.length)return null;
+    const geometry=new T.BufferGeometry();
+    geometry.setAttribute('position',new T.BufferAttribute(surface.positions,3));
+    geometry.setAttribute('uv',new T.BufferAttribute(surface.uvs,2));
+    geometry.setIndex(new T.BufferAttribute(surface.indices,1));
+    const map=new T.CanvasTexture(surface.texture);map.colorSpace=T.SRGBColorSpace;
+    map.generateMipmaps=false;map.minFilter=T.LinearFilter;
+    const material=new T.MeshBasicMaterial({map,side:T.DoubleSide,alphaTest:.45,toneMapped:false});
+    const mesh=new T.Mesh(geometry,material);mesh.userData.surface=surface;scene.add(mesh);return mesh;
+  }
+  function cropObserved(mesh){
+    if(!mesh)return;
+    const box=settings.isolate&&settings.observations?.find(o=>o.id===selection)?.bbox;
+    const key=box?box.join(','):'all';
+    if((mesh.userData.crop||'all')===key)return;
+    const s=mesh.userData.surface,cfg=settings.config,indices=[];
+    if(box){
+      for(let i=0;i<s.cells.length;i++){
+        const u=(s.uvs[i*8]+s.uvs[i*8+6])*.5*cfg.width,v=(1-(s.uvs[i*8+1]+s.uvs[i*8+7])*.5)*cfg.height;
+        if(u>=box[0]&&u<=box[0]+box[2]&&v>=box[1]&&v<=box[1]+box[3])
+          indices.push(...s.indices.subarray(i*6,i*6+6));
+      }
+    }
+    mesh.geometry.setIndex(new T.BufferAttribute(box?new Uint32Array(indices):s.indices,1));mesh.userData.crop=key;
+  }
+  function setObservedPeople(surface,registration=null){
+    removeObserved(observedPeopleMesh);
+    observedPeopleMesh=observedMesh(surface);
+    if(registration)observedCamera=registration;
+    if(observedPeopleMesh){
+      observedPeopleMesh.visible=settings.depthMode==='observed'&&settings.models!==false;
+      observedPeopleMesh.renderOrder=2;
+      cropObserved(observedPeopleMesh);
+    }
+    if(viewMode==='camera'&&settings.depthMode==='observed')cameraAligned();
+  }
   function clearDepthObjects(){
+    removeObserved(observedRoomMesh);removeObserved(observedPeopleMesh);
+    observedRoomMesh=observedPeopleMesh=null;
+    observedCamera=null;
     for(const obj of [depthPoints,depthMesh,occludedMeshObj,roomShellMesh,roomShellEdges,planarProjMesh]){
       if(obj){scene.remove(obj);obj.geometry.dispose();if(obj.material!==mats.roomEdge)obj.material.dispose();}
     }
@@ -746,7 +825,9 @@ function webgl(T,OrbitControls,vp,onSelect,onStats){
   function setDepthScene(cloud,texSource=null){
     clearDepthObjects();
     depthScene=cloud;cropKey='';
+    if(!cloud){solidScene.set(null,null,settings);framedVolume=null;}
     if(cloud){
+      observedRoomMesh=observedMesh(cloud.observed);
       const geom=(withUv=false)=>{
         const g=new T.BufferGeometry();
         g.setAttribute('position',new T.BufferAttribute(cloud.positions,3));
@@ -814,6 +895,9 @@ function webgl(T,OrbitControls,vp,onSelect,onStats){
   function applyDepth(){
     if(!depthScene)return;
     const mode=settings.depthMode||'architectural';
+    if(observedRoomMesh)observedRoomMesh.visible=mode==='observed'&&settings.roomShell!==false;
+    if(observedPeopleMesh)observedPeopleMesh.visible=mode==='observed'&&settings.models!==false;
+    if(mode==='observed'){cropObserved(observedRoomMesh);cropObserved(observedPeopleMesh);}
     const isArch=mode==='architectural'||mode==='hybrid';
     const showPred=settings.predicted!==false&&!settings.isolate&&mode==='surface';
     depthPoints.visible=mode==='points';
@@ -831,6 +915,7 @@ function webgl(T,OrbitControls,vp,onSelect,onStats){
     if(planarProjMesh)planarProjMesh.visible=mode==='hybrid'&&settings.roomShell!==false&&!settings.isolate&&Boolean(cleanPlateTexture||roomTexture);
     if(roomShellMesh)roomShellMesh.visible=showPred&&settings.roomShell!==false;
     if(roomShellEdges)roomShellEdges.visible=(showPred||isArch)&&settings.roomShell!==false&&mode!=='off';
+    if(mode==='volume')return;
 
     const key=(settings.isolate?selection:'all')+'|'+settings.config?.width+'|'+mode;
     if(key===cropKey)return;
@@ -856,6 +941,9 @@ function webgl(T,OrbitControls,vp,onSelect,onStats){
   function render(t){
     requestAnimationFrame(render);
     if(!active||document.hidden)return;
+    // Camera-visible pixels already account for the desk/monitor occlusion.
+    // In a novel view the reconstructed depths determine the ordering.
+    if(observedPeopleMesh)observedPeopleMesh.material.depthTest=viewMode!=='camera';
     const dt=Math.min(.1,Math.max(.004,(t-(lastFrame||t-16.6))/1000));
     lastFrame=t;
     const alpha=settings.liveInterpolate?(1-Math.exp(-20*dt)):1;
@@ -944,7 +1032,8 @@ function webgl(T,OrbitControls,vp,onSelect,onStats){
         }
       }
     }
-    controls.update();
+    if(settings.depthMode!=='volume'||viewMode!=='camera')controls.update();
+    if(settings.depthMode==='volume')solidScene.updateVisibility(currentVolume(),settings,camera.position.toArray());
     renderer.render(scene,camera);
     settings.onDrawn?.();
     frames++;
@@ -954,15 +1043,43 @@ function webgl(T,OrbitControls,vp,onSelect,onStats){
 
   function cameraAligned(){
     const cfg=settings.config;if(!cfg)return;
+    if(settings.depthMode==='volume'&&currentVolume()){
+      applyVolumeFrame('camera');return;
+    }
+    camera.up.set(0,1,0);
     const cy=cfg.cameraHeight-(cfg.groundOffset||0);
     const pitch=depthScene?.camPitch||0;
     camera.fov=2*Math.atan(Math.tan(cfg.fov*Math.PI/360)/Math.min(camera.aspect,cfg.width/cfg.height))*180/Math.PI;
     camera.updateProjectionMatrix();
+    if(observedCamera&&settings.depthMode==='observed'){
+      const {a,b,dx,dy}=observedCamera,ar=camera.aspect,sourceAR=cfg.width/cfg.height;
+      const transform=new T.Matrix4().set(a,b/ar,0,2*dx*Math.min(1,sourceAR/ar),
+        -b*ar,a,0,-2*dy*Math.min(1,ar/sourceAR),0,0,1,0,0,0,0,1);
+      camera.projectionMatrix.premultiply(transform);
+      camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+    }
     camera.position.set(0,cy,0);
     controls.target.set(0,cy-3.2*Math.sin(pitch),-3.2*Math.cos(pitch));
     controls.update();
   }
-  controls.addEventListener('start',()=>{viewMode='orbit';controls.autoRotate=false;renderer.clippingPlanes=[];});
+  let userOrbit=false;
+  controls.addEventListener('start',()=>{
+    userOrbit=true;controls.autoRotate=false;renderer.clippingPlanes=[];
+    if(settings.depthMode!=='volume')viewMode='orbit';
+  });
+  controls.addEventListener('change',()=>{
+    if(userOrbit&&settings.depthMode==='volume'&&viewMode!=='orbit'){viewMode='orbit';camera.up.set(0,1,0);}
+  });
+  controls.addEventListener('end',()=>{userOrbit=false;});
+  function applyVolumeFrame(kind){
+    const room=currentVolume();if(!room)return;
+    const frame=volumeFrame(room,kind,camera.aspect);
+    const b=room.bounds,span=Math.max(1,b.rightX-b.leftX,b.frontZ-b.backZ,b.ceilY-b.floorY);
+    camera.fov=frame.vfov;camera.near=.045;camera.far=Math.max(90,span*12);camera.updateProjectionMatrix();
+    controls.maxDistance=Math.max(32,span*7);
+    camera.up.fromArray(frame.up);camera.position.fromArray(frame.position);controls.target.fromArray(frame.target);
+    controls.update();camera.position.fromArray(frame.position);camera.lookAt(controls.target);
+  }
   function roomCenter(){
     const b=depthScene?.roomShell?.bounds;
     return b?[(b.leftX+b.rightX)/2,(b.floorY+b.ceilY)*.38,(b.frontZ+b.backZ)/2]:[0,1.0,-2.8];
@@ -970,6 +1087,10 @@ function webgl(T,OrbitControls,vp,onSelect,onStats){
   function view(kind){
     viewMode=kind;
     if(kind!=='auto')controls.autoRotate=false;
+    if(settings.depthMode==='volume'){
+      renderer.clippingPlanes=[];controls.autoRotate=kind==='auto';applyVolumeFrame(kind);return;
+    }
+    camera.up.set(0,1,0);
     if(kind==='camera'){cameraAligned();return;}
     renderer.clippingPlanes=[];
     camera.fov=48;camera.updateProjectionMatrix();
@@ -980,11 +1101,24 @@ function webgl(T,OrbitControls,vp,onSelect,onStats){
     else if(kind==='right'){camera.position.set(cx+span*1.35,cy+.55,cz+.15);controls.target.set(cx,cy,cz);}
     else if(kind==='back'){camera.position.set(cx,cy+1.0,cz-span*1.35);controls.target.set(cx,cy,cz);}
     else if(kind==='auto'){camera.position.set(cx+span*1.05,cy+1.9,cz+span*1.05);controls.target.set(cx,cy,cz);controls.autoRotate=true;}
+    else if(settings.depthMode==='observed'){
+      const y=settings.config.cameraHeight-(settings.config.groundOffset||0);
+      camera.position.set(span*.20,y+.20,.38);
+      controls.target.set(0,y-.02,-2.5);
+    }
     else{camera.position.set(cx+span*1.08,cy+2.3,cz+span*1.08);controls.target.set(cx,cy,cz);}
     controls.update();
   }
   function focusOn(o){
     if(!o)return;
+    if(settings.depthMode==='volume'&&currentVolume()){
+      const entity=[...(currentVolume().entities||[]),...(settings.volumePeople?.entities||[])].find(e=>e.id===o.id);
+      if(!entity?.center)return;
+      const target=new T.Vector3().fromArray(entity.center),size=Math.max(.6,...(entity.size||[]));
+      const dir=camera.position.clone().sub(controls.target).normalize();
+      viewMode='orbit';controls.autoRotate=false;camera.up.set(0,1,0);camera.fov=36;camera.updateProjectionMatrix();
+      camera.position.copy(target).addScaledVector(dir,size*2.5);controls.target.copy(target);controls.update();return;
+    }
     viewMode='orbit';controls.autoRotate=false;renderer.clippingPlanes=[];
     camera.fov=48;camera.updateProjectionMatrix();
     const ty=o.y+Math.max(.35,o.h*.52);
@@ -1002,6 +1136,7 @@ function webgl(T,OrbitControls,vp,onSelect,onStats){
     camera.aspect=vp.clientWidth/vp.clientHeight;
     camera.updateProjectionMatrix();
     if(viewMode==='camera')cameraAligned();
+    else if(settings.depthMode==='volume'&&viewMode!=='orbit')applyVolumeFrame(viewMode);
   }).observe(vp);
 
   let start;
@@ -1010,19 +1145,34 @@ function webgl(T,OrbitControls,vp,onSelect,onStats){
     if(!start||Math.hypot(e.clientX-start[0],e.clientY-start[1])>5)return;
     const rect=renderer.domElement.getBoundingClientRect(),ray=new T.Raycaster();
     ray.setFromCamera(new T.Vector2((e.clientX-rect.left)/rect.width*2-1,1-(e.clientY-rect.top)/rect.height*2),camera);
+    if(settings.depthMode==='volume'){
+      const id=solidScene.pick(ray);if(id!=null)onSelect(id);return;
+    }
+    if(settings.depthMode==='observed'){
+      const hit=ray.intersectObjects([observedPeopleMesh,observedRoomMesh].filter(m=>m?.visible),false)[0];
+      if(hit?.uv){
+        const x=hit.uv.x*settings.config.width,y=(1-hit.uv.y)*settings.config.height;
+        const candidates=(settings.observations||[]).filter(({bbox:b})=>b&&x>=b[0]&&x<=b[0]+b[2]&&y>=b[1]&&y<=b[1]+b[3]);
+        candidates.sort((a,b)=>a.bbox[2]*a.bbox[3]-b.bbox[2]*b.bbox[3]);
+        if(candidates.length)onSelect(candidates[0].id);
+      }
+      return;
+    }
     for(const h of ray.intersectObjects([...records.values()].map(r=>r.group),true)){
       let n=h.object;while(n.parent&&!n.userData.id)n=n.parent;
       if(n.userData.id){onSelect(n.userData.id);break;}
     }
   });
   view('camera');
-  return {update,setBackground,setDepthScene,updateCleanPlate,view,focusOn,screenshot,setActive:v=>active=v,type:'WebGL'};
+  return {update,setBackground,setDepthScene,setObservedPeople,updateCleanPlate,view,focusOn,screenshot,setActive:v=>active=v,type:'WebGL'};
 }
 
 function canvasRenderer(vp,onSelect,onStats){
   const c=document.createElement('canvas');c.style.touchAction='none';c.setAttribute('aria-label','Cảnh 3D tương thích Canvas');vp.append(c);
   const ctx=c.getContext('2d');
   let items=[],opts={},yaw=.55,pitch=.37,zoom=78,W=1,H=1,dirty=true,active=true,drag=null,bg=null,bgCfg={},last=0,frames=0,fpsStart=performance.now(),viewMode='camera',depthScene=null;
+  const solidCanvas=createVolumeCanvas(),currentVolume=()=>opts.volumeRoom||depthScene?.volumeRoom;
+  let focusVolume=null;
   const bgCanvas=document.createElement('canvas'),bgCtx=bgCanvas.getContext('2d');bgCanvas.width=480;bgCanvas.height=360;
 
   const project=([x,y,z])=>{
@@ -1145,12 +1295,68 @@ function canvasRenderer(vp,onSelect,onStats){
     }
   }
 
+  let observedPeople=null,observedCamera=null;
+  function drawObserved(){
+    const surfaces=[opts.roomShell!==false&&depthScene?.observed,opts.models!==false&&observedPeople].filter(Boolean);
+    const box=opts.isolate&&items.find(o=>o.id===opts.selected)?.bbox;
+    if(viewMode==='camera'){
+      const ar=opts.config.width/opts.config.height,w=Math.min(W,H*ar)*zoom/78,h=w/ar;
+      if(observedCamera){
+        const {a,b,dx,dy}=observedCamera;
+        ctx.translate(W/2+dx*w,H/2+dy*h);ctx.transform(a,b,-b,a,0,0);ctx.translate(-W/2,-H/2);
+      }
+      if(box){
+        ctx.beginPath();ctx.rect((W-w)/2+box[0]*w/opts.config.width,(H-h)/2+box[1]*h/opts.config.height,
+          box[2]*w/opts.config.width,box[3]*h/opts.config.height);ctx.clip();
+      }
+      for(const s of surfaces)ctx.drawImage(s.texture,(W-w)/2,(H-h)/2,w,h);
+    }else{
+      const cells=[];
+      for(const s of surfaces){
+        for(let i=0;i<s.cells.length;i++){
+          const k=s.cells[i]*4;
+          if(s.rgba[k+3]<100)continue;
+          if(box){
+            const x=s.uvs[8*i]*opts.config.width,y=(1-s.uvs[8*i+1])*opts.config.height;
+            if(x<box[0]||y<box[1]||x>box[0]+box[2]||y>box[1]+box[3])continue;
+          }
+          const corners=[0,1,3,2].map(j=>{
+            const n=(4*i+j)*3;return project(s.positions.subarray(n,n+3));
+          });
+          cells.push({corners,z:corners[0][2],color:'rgb('+s.rgba.slice(k,k+3).join(',')+')'});
+        }
+      }
+      cells.sort((a,b)=>a.z-b.z);
+      for(const cell of cells)path(cell.corners,cell.color,true);
+    }
+  }
   function draw(){
     ctx.clearRect(0,0,W,H);
     ctx.save();
+    if(opts.depthMode==='volume'){
+      const room=currentVolume();
+      if(room){
+        const free=viewMode==='orbit'||viewMode==='auto';
+        const frame=volumeFrame(room,viewMode,W/H,free?{yaw,pitch,zoom:zoom/78}:null);
+        if(!free&&viewMode!=='camera'&&zoom!==78){
+          frame.position=frame.position.map((v,i)=>frame.target[i]+(v-frame.target[i])*78/zoom);
+        }
+        if(focusVolume&&free){
+          const d=Math.max(.6,...(focusVolume.size||[]))*2.5*78/zoom;
+          frame.target=focusVolume.center;
+          frame.position=[frame.target[0]+d*Math.sin(yaw)*Math.cos(pitch),frame.target[1]+d*Math.sin(pitch),
+            frame.target[2]+d*Math.cos(yaw)*Math.cos(pitch)];
+        }
+        solidCanvas.draw(ctx,W,H,room,opts.volumePeople,opts,frame);
+      }
+      ctx.restore();frames++;opts.onDrawn?.();return;
+    }
     if(viewMode==='camera'&&opts.config){
       const ar=opts.config.width/opts.config.height,w=Math.min(W,H*ar),h=w/ar;
       ctx.beginPath();ctx.rect((W-w)/2,(H-h)/2,w,h);ctx.clip();
+    }
+    if(opts.depthMode==='observed'){
+      drawObserved();ctx.restore();frames++;opts.onDrawn?.();return;
     }
     const gridY=depthScene?.roomShell&&opts.predicted!==false?depthScene.roomShell.bounds.floorY:0;
     if(opts.grid){
@@ -1304,6 +1510,9 @@ function canvasRenderer(vp,onSelect,onStats){
   c.onpointerup=e=>{
     if(drag&&!drag.moved){
       const r=c.getBoundingClientRect();let best=null,d=60;
+      if(opts.depthMode==='volume'){
+        const id=solidCanvas.pick(e.clientX-r.left,e.clientY-r.top);if(id!=null)onSelect(id);drag=null;return;
+      }
       for(const o of items){const p=project([o.x,o.y+o.h/2,o.z]),v=Math.hypot(e.clientX-r.left-p[0],e.clientY-r.top-p[1]);if(v<d){best=o.id;d=v;}}
       if(best)onSelect(best);
     }
@@ -1312,17 +1521,29 @@ function canvasRenderer(vp,onSelect,onStats){
   c.onwheel=e=>{e.preventDefault();zoom=Math.max(22,Math.min(180,zoom-e.deltaY*.08));dirty=true;};
   return{
     type:'Canvas',
-    setDepthScene:d=>{depthScene=d;dirty=true;},
+    setDepthScene:d=>{depthScene=d;observedPeople=observedCamera=null;dirty=true;},
+    setObservedPeople:(s,m)=>{observedPeople=s;if(m)observedCamera=m;dirty=true;},
     updateCleanPlate:()=>{},
-    update:(d,s)=>{items=d;opts=s;dirty=true;if(active&&W>1){draw();dirty=false;}},
+    update:(d,s)=>{
+      if(s.depthMode==='volume'&&opts.depthMode!=='volume'){viewMode='volume-default';yaw=.62;pitch=.54;zoom=78;focusVolume=null;}
+      items=d;opts=s;dirty=true;if(active&&W>1&&s.depthMode!=='volume'){draw();dirty=false;}
+    },
     setActive:v=>{active=v;dirty=true;},
     view:kind=>{
-      viewMode=kind;autoSpin=kind==='auto';
+      viewMode=kind;autoSpin=kind==='auto';focusVolume=null;
+      if(opts.depthMode==='volume'){
+        yaw=kind==='left'?-Math.PI/2:kind==='right'?Math.PI/2:kind==='back'?Math.PI:kind==='top'?0:.62;
+        pitch=kind==='top'?Math.PI/2-.001:['left','back','right'].includes(kind)?.055:.54;
+        zoom=78;dirty=true;return;
+      }
       yaw=kind==='orbit'||kind==='auto'?.55:kind==='left'?-Math.PI/2:kind==='right'?Math.PI/2:kind==='back'?Math.PI:0;
       pitch=kind==='top'?1.48:kind==='camera'?0:(kind==='left'||kind==='right'||kind==='back')?.18:.37;
       zoom=78;dirty=true;
     },
-    focusOn:()=>{viewMode='orbit';autoSpin=false;yaw=.45;pitch=.28;zoom=118;dirty=true;},
+    focusOn:o=>{
+      focusVolume=opts.depthMode==='volume'&&[...(currentVolume()?.entities||[]),...(opts.volumePeople?.entities||[])].find(e=>e.id===o?.id);
+      viewMode='orbit';autoSpin=false;yaw=.45;pitch=.28;zoom=focusVolume?78:118;dirty=true;
+    },
     screenshot:()=>{draw();return c.toDataURL('image/png');},
     setBackground:(source,cfg)=>{
       bg=source;bgCfg=cfg;

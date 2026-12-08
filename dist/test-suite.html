@@ -366,7 +366,7 @@
       const boxOnly = C.lift({ class: 'person', id: 'P2', score: .85, bbox: [440, 180, 95, 130] }, cfg);
       const proxy = R.proxySkeleton(boxOnly, cfg, true);
       assert.equal(proxy.proxy, true);
-      assert.equal(proxy.posture.support, 'sitting');
+      assert.equal(proxy.posture.support, 'unknown');
       assert.equal(proxy.points.length, 17);
       const mesh = R.humanMesh(proxy, cfg);
       assert(mesh && mesh.vertices > 200 && mesh.positions.every(Number.isFinite));
@@ -1036,7 +1036,7 @@
       assert(store.events.some(e => e.kind === 'person' && e.message.includes('P1 xuất hiện')), 'Real person P1 must emit clean entry event');
     });
 
-    test('V19-04: Scientific Benchmark Report exports Measurement-standard Markdown table & CSV telemetry', () => {
+    test('V19-04: benchmark exports sample statistics, scene units and CSV telemetry', () => {
       const store = new TWIN.TwinStateStore({ thingId: 'org.spatiallab:bench-room' });
       store.lockRoom({ bounds: { width: 4.5, depth: 3.8, height: 2.7 } }, { inpaintedCells: 96 });
       for (let i = 0; i < 6; i++) {
@@ -1044,7 +1044,7 @@
         store.updateFrame([], { nodes: [], edges: [] }, i * 150, { live: true, poseMs: 52 + i * 2, poseRate: 17.5 });
       }
       const md = store.toBenchmarkMarkdown({ sourceMode: 'webcam', poseBackend: 'wasm', rendererType: 'WebGL' });
-      assert(md.includes('95% CI (k=2)') && md.includes('P50 (ms)') && md.includes('RMS dịch chuyển'), 'Markdown benchmark must contain Measurement standard headings');
+      assert(md.includes('2 × SD / √N (ms)') && md.includes('P95 (ms)') && md.includes('phần nghìn đơn vị cảnh'));
       const csv = store.toBenchmarkCSV();
       assert(csv.startsWith('timestamp_ms,people_count,pose_ms,pose_hz') && csv.split('\n').length >= 6, 'CSV telemetry must include header and recorded rows');
     });
@@ -1458,7 +1458,7 @@
       assert(Math.abs(dTurn - dFront) / dFront < 0.20, `Turned depth ${dTurn.toFixed(2)} drifted vs front ${dFront.toFixed(2)}`);
     });
 
-    test('V25-03: CameraDriftDetector separates uniform lighting gain, coherent pan, and instant scene-cut', () => {
+    test('V25-03: CameraDriftDetector separates lighting gain, coherent pan, and a persistent cut', () => {
       const W = 48, H = 36;
       const det = new TwinEngine.CameraDriftDetector();
       const mkPattern = (gain, shiftX, cut) => {
@@ -1483,8 +1483,11 @@
       const panned = det.evaluate(mkPattern(1.0, 4, false), W, H, []);
       assert.equal(panned.motionKind, 'pan', `Expected coherent pan classification, got ${panned.motionKind} (drift=${panned.drift.toFixed(3)})`);
       assert(panned.panDx !== 0, 'Expected non-zero panDx on horizontal camera pan');
+      det.lockReference(mkPattern(1.0, 0, false), W, H, []);
       const cut = det.evaluate(mkPattern(1.0, 0, true), W, H, []);
-      assert(cut.sceneCut && cut.recalibrate, `Expected instant sceneCut=true on hard scene change (drift=${cut.drift.toFixed(3)})`);
+      assert.equal(cut.sceneCut, false);
+      const repeated = det.evaluate(mkPattern(1.0, 0, true), W, H, []);
+      assert(repeated.sceneCut && repeated.recalibrate);
     });
 
     test('V25-04: estimateObjectYawPCA recovers ~35deg rotated furniture yaw while ignoring far-wall background', () => {
@@ -1691,8 +1694,10 @@
       const sm = new TWIN.StaticObjectMap({ ttlMs: 20000 });
       const deskA = { id: 'O1', class: 'desk', name: 'Bàn', x: 0.4, y: 0, z: -3.2, w: 1.2, h: 0.75, d: 0.65, yaw: 0, bbox: [240, 220, 160, 100], score: 0.8 };
       const noiseCup = { id: 'O9', class: 'chair', name: 'Ghế', x: -1.5, y: 0, z: -2.0, w: 0.5, h: 0.85, d: 0.5, yaw: 0, bbox: [80, 200, 60, 80], score: 0.5 };
-      sm.ingest([deskA, noiseCup], 1000);
-      sm.ingest([{ ...deskA, x: 0.45, z: -3.18 }], 1600); // desk confirmed (2 hits), noiseCup only 1 hit
+      sm.ingest([{...deskA, seen:1000}, {...noiseCup, seen:1000}], 1000);
+      sm.ingest([{ ...deskA, seen:1600, x: 0.45, z: -3.18 }], 1600);
+      assert.equal(sm.getPersistedMissing([], 1600).length, 0);
+      sm.ingest([{ ...deskA, seen:2000, x: 0.45, z: -3.18 }], 2000);
       sm.ingest([], 8000); // both temporarily occluded; noiseCup (>5.5s, 1 hit) expires, desk persists!
       const persisted = sm.getPersistedMissing([], 8200);
       assert.equal(persisted.length, 1, `Expected 1 confirmed persisted desk, got ${persisted.length}`);

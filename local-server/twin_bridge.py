@@ -12,6 +12,7 @@ import queue
 import threading
 import time
 import urllib.request
+from datetime import datetime, timezone
 from typing import Any
 
 logger = logging.getLogger("spatial-lab.bridge")
@@ -26,6 +27,9 @@ def build_ditto_envelope(
     detections = result.get("detections", [])
     people = [d for d in detections if d.get("class") == "person"]
     objects = [d for d in detections if d.get("class") != "person"]
+    event_ns = _event_time_ns(result)
+    seconds, nanos = divmod(event_ns, 1_000_000_000)
+    utc = datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
     return {
         "topic": f"{namespace}/{thing_name}/things/twin/commands/modify",
         "headers": {"content-type": "application/json", "correlation-id": str(result.get("seq", 0))},
@@ -39,7 +43,8 @@ def build_ditto_envelope(
                     "serverMs": round(float(result.get("server_ms", 0.0)), 2),
                     "peopleCount": len(people),
                     "objectCount": len(objects),
-                    "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "timestamp": f"{utc}.{nanos:09d}Z",
+                    "timestampSource": "server-receive" if "server_received_at_ns" in result else "publisher",
                 }
             },
             "entities": {
@@ -67,6 +72,11 @@ def build_ditto_envelope(
     }
 
 
+def _event_time_ns(result: dict[str, Any]) -> int:
+    stamp = result.get("server_received_at_ns", result.get("published_at_ns"))
+    return int(stamp) if stamp is not None else time.time_ns()
+
+
 def format_influx_line(result: dict[str, Any], room_tag: str = "room-main") -> str:
     """Format telemetry as InfluxDB v2 Line Protocol (nanosecond precision)."""
     detections = result.get("detections", [])
@@ -74,7 +84,7 @@ def format_influx_line(result: dict[str, Any], room_tag: str = "room-main") -> s
     obj_n = len(detections) - people_n
     inf_ms = float(result.get("inference_ms", 0.0))
     srv_ms = float(result.get("server_ms", 0.0))
-    ts_ns = time.time_ns()
+    ts_ns = _event_time_ns(result)
     return (
         f"spatial_twin,room={room_tag} "
         f"people_count={people_n}i,object_count={obj_n}i,"
@@ -122,6 +132,8 @@ class TwinExternalPublisher:
             }
 
     def publish(self, result: dict[str, Any]) -> dict[str, Any]:
+        if "server_received_at_ns" not in result:
+            result = {**result, "published_at_ns": str(time.time_ns())}
         envelope = build_ditto_envelope(result)
         self.latest_ditto = envelope
         if self._enabled:

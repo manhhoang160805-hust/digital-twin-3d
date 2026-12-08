@@ -37,6 +37,21 @@ export function projectFloor(model,u,v){
   return {x:x*model.width,z:z*model.depth};
 }
 
+// A held-out floor landmark has a surveyed position and an independently clicked pixel.
+export function checkFloorLandmark(model,x,z,u,v,width,height){
+  if(!model||![x,z,u,v,width,height].every(Number.isFinite)||width<=0||height<=0||
+    x<0||x>model.width||z<0||z>model.depth||u<0||u>1||v<0||v>1)return null;
+  const [a,b,c,d,e,f,g,h]=model.h,X=x/model.width,Z=z/model.depth;
+  const A=a-X*g,B=b-X*h,D=d-Z*g,E=e-Z*h,det=A*E-B*D;
+  if(Math.abs(det)<1e-10)return null;
+  const expectedU=((X-c)*E-B*(Z-f))/det,expectedV=(A*(Z-f)-D*(X-c))/det;
+  const observed=projectFloor(model,u,v);
+  if(!observed)return null;
+  return {x,z,u,v,expectedU,expectedV,width,height,
+    errorM:Math.hypot(x-observed.x,z-observed.z),
+    errorPx:Math.hypot((expectedU-u)*width,(expectedV-v)*height)};
+}
+
 function standingFeet(person,model,w,h){
   if(!model||person.poseHeld||person.missed||person.stale||person.predicting||person.proxy||person.posture?.support!=='standing')return [];
   const hits=[];

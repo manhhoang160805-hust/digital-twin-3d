@@ -1,4 +1,10 @@
-# Spatial Lab v4 — camera, người và cảnh ngữ nghĩa
+# Spatial Lab · bản phát triển trên máy
+
+Phòng máy mở ở chế độ mô hình thể tích 3D. Phòng và nội thất có hình học riêng, người được cập nhật theo video. Xem [cách xoay, đo và kết quả đối chiếu ngày 08/12/2026](docs/Kien-truc-digital-twin-phong-va-nguoi.md) để phân biệt các mốc đã khớp trên ảnh với kích thước còn ước lượng.
+
+[Mở bản sao số với video phòng máy](http://127.0.0.1:8765/index.html?sample=clip-2) khi server cục bộ đang chạy. [Kết quả kiểm thử và hướng dẫn hiệu chuẩn sàn ngày 07/12/2026](docs/Ke-hoach-danh-gia-va-trien-khai.md) có cấu hình đã dùng, số đo trên ba clip và lệnh khởi động lại.
+
+## Spatial Lab v4 — camera, người và cảnh ngữ nghĩa
 
 Bản này bổ sung SegFormer B0 ADE20K để phân vùng ngữ nghĩa tường, sàn, trần, đồ đạc và môi trường từ một khung hình được giữ. Các vùng được tô màu lên bề mặt 3D tương ứng; chú giải thể hiện loại và tỷ lệ pixel, không đếm vật. Nhãn có thể sai, chưa nhận dạng vật liệu gạch và không phải phân đoạn từng cá thể. `semantic-worker.js` tải trọng số trên thiết bị và chạy WASM trong worker. JSON v4 có thêm bản đồ nhãn, PLY vẫn xuất màu ảnh gốc.
 

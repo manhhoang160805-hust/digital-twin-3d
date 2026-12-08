@@ -828,7 +828,9 @@ function extractSemanticObjects(semantic,field,existingItems,cfg){
       Math.max(12,(maxY-minY+1)/H*cfg.height)
     ];
     // Skip if already covered by a primary detector object of compatible category.
-    const duplicate=(existingItems||[]).some(e=>e.class!=='person'&&(C.iou(e.bbox,bbox)>.28||C.overlapFraction(bbox,e.bbox)>.55));
+    const family=c=>({'dining table':'desk',table:'desk',monitor:'tv',screen:'tv',sofa:'couch'}[c]||c);
+    const duplicate=(existingItems||[]).some(e=>family(e.class)===family(mapped)&&e.bbox&&
+      (C.iou(e.bbox,bbox)>.28||C.overlapFraction(bbox,e.bbox)>.55));
     if(duplicate)continue;
     // Sample depth strictly on semantic component pixels
     const depths=[];
@@ -1487,7 +1489,8 @@ function sceneGeometry(cloud,semantic,bodyMask,cfg){
     }
     // 1. Estimate global camera pitch tilt only on high-consensus structural planes so noisy video frames don't tilt people horizontally.
     let pitchEst=0;
-    if(floorPts.length>=60){
+    if(Number.isFinite(cfg.floorFit?.pitch))pitchEst=cfg.floorFit.pitch;
+    else if(floorPts.length>=60){
       const rawFl=fitPlaneRansac(cloud,floorPts,.44,.062);
       if(rawFl&&rawFl.ratio>=.60){
         const fn=rawFl.normal[1]<0?mul(rawFl.normal,-1):rawFl.normal;
@@ -1681,9 +1684,9 @@ function proxySkeleton(o,cfg,seated){
     return {x:px,y:py,inFrame,score:inFrame?.5:.05,world,inferred:true};
   });
   return {...o,keypoints:pts,points:pts,landmarks:null,has3D:false,proxy:true,
-    posture:{label:seated?'Ngồi (ước lượng theo hộp)':'Đứng (ước lượng theo hộp)',support:seated?'sitting':'standing',supportSource:'context',
-      reason:'Chỉ có hộp người từ bộ phát hiện (xa/bị che); dáng người suy ra từ tỉ lệ hộp và ghế xung quanh.',
-      angles:[],style:{trunk:'',legs:'',seat:seated?'chair':''},confidence:'thấp'}};
+    posture:{label:'Có người · tư thế chưa rõ',support:'unknown',supportSource:'box',
+      reason:'Camera phát hiện người qua hộp bao. Khớp trên hình minh họa được dựng theo kích thước hộp.',
+      angles:[],style:{trunk:'',legs:'',seat:''},confidence:'thấp'}};
 }
 
 // Physical dimension sanity bounds (in units of humanHeight / 1.7) so noisy depth never creates
@@ -1848,7 +1851,7 @@ function placeInRoom(items,cfg,room){
     };
     const rectifyVec=v=>[v[0],v[1]*cp-v[2]*sp,v[1]*sp+v[2]*cp];
     for(const o of rawObjects){
-      if(o._pitchRectified)continue;
+      if(o.layoutPlaced||o._pitchRectified)continue;
       const rp=rectifyPt([o.x,o.y,o.z]);
       o.x=rp[0];o.y=rp[1];o.z=rp[2];
       o.depth=Math.max(.2,-o.z);
@@ -1875,6 +1878,7 @@ function placeInRoom(items,cfg,room){
 
   // 1. Furniture stands strictly on floorY with sane physical dimensions & floor-contact depth consistency.
   for(const o of rawObjects){
+    if(o.layoutPlaced)continue;
     clampObjectDims(o);
     if(!C.FLOOR_CLASSES.has(o.class))continue;
     const bottomVisible=o.bbox[1]+o.bbox[3]<cfg.height-6;
@@ -1911,6 +1915,14 @@ function placeInRoom(items,cfg,room){
     const dup=objects.some(k=>{
       if(objGroup(k.class)!==g)return false;
       const distXZ=Math.hypot(o.x-k.x,o.z-k.z);
+      if(cfg.observedLayout&&(g==='chair'||g==='table')){
+        if(k.layoutPlaced&&o.layoutPlaced)return k.id===o.id;
+        if(!o.bbox||!k.bbox)return false;
+        // Adjacent rows can overlap in the image; noisy depth can collapse adjacent columns.
+        // Require agreement in both domains before dropping a furniture observation.
+        const separationLimit=g==='chair'?.44*s:.55*s;
+        return distXZ<separationLimit&&C.iou(o.bbox,k.bbox)>=.38;
+      }
       const ov2d=o.bbox&&k.bbox?Math.max(C.iou(o.bbox,k.bbox),C.overlapFraction(o.bbox,k.bbox)*.75):0;
       if(g==='laptop')return distXZ<.36*s||ov2d>.28;
       if(g==='chair')return distXZ<.44*s||ov2d>.34;
@@ -1933,7 +1945,7 @@ function placeInRoom(items,cfg,room){
   if(room){
     const B=room.bounds,wallPad=.05;
     for(const o of objects){
-      if(!['couch','bed','cabinet','shelf','bookcase'].includes(o.class))continue;
+      if(o.layoutPlaced||!['couch','bed','cabinet','shelf','bookcase'].includes(o.class))continue;
       const dLeft=Math.abs(o.x-B.leftX),dRight=Math.abs(o.x-B.rightX),dBack=Math.abs(o.z-B.backZ);
       let sidePref=null;
       if(o.class==='couch'){
@@ -2114,13 +2126,14 @@ function placeInRoom(items,cfg,room){
       }
     }else if(sup==='sitting'){
       const anchor=hipAnchor();
-      let seat=objects.find(o=>o.id===p.posture?.seatId&&!o._claimedBy);
+      let seat=!cfg.observedLayout&&objects.find(o=>o.id===p.posture?.seatId&&!o._claimedBy);
       if(!seat&&!floorSit){
         // Prefer claiming a real detected chair/sofa within 1.15m (prioritizing 2D overlap + 3D closeness) before spawning fake chairs!
         const seatCands=objects.filter(o=>C.SEAT_CLASSES.has(o.class)&&!o._claimedBy).map(o=>{
           const distXZ=Math.hypot(o.x-p.x,o.z-p.z);
           const ov2d=p.bbox&&o.bbox?C.overlapFraction(p.bbox,o.bbox):0;
           const maxR=o.class==='couch'?Math.max(1.25,o.w*.65):1.15*s;
+          if(cfg.observedLayout&&(!anchor?.real||p.proxy||distXZ>maxR||ov2d<.12))return null;
           if(distXZ>maxR&&ov2d<.18)return null;
           const sc=(ov2d>0?ov2d*1.8:0)+(1-Math.min(distXZ,maxR)/maxR);
           return {o,sc};
@@ -2133,7 +2146,11 @@ function placeInRoom(items,cfg,room){
           const tz=seat.z/Math.min(-.2,hip[2]);
           if(tz>.78&&tz<1.28)hip=moveAlongRay(p,hip,tz);
         }
-        if(seat.class==='chair'||seat.class==='bench'||seat.class==='toilet'){
+        if(cfg.observedLayout){
+          seat._claimedBy=p.id;
+          const top=seat.y+seat.h*(C.SEAT_FRAC[seat.class]||.52);
+          moveItem(p,[seat.x-hip[0],top+.085*s-hip[1],seat.z-hip[2]]);
+        }else if(seat.class==='chair'||seat.class==='bench'||seat.class==='toilet'){
           seat._claimedBy=p.id;
           hip=fitChairToPerson(seat,hip);
         }else if(seat.class==='couch'){
@@ -2160,6 +2177,8 @@ function placeInRoom(items,cfg,room){
         if(floorSit){
           moveItem(p,[0,(floorY+.13*s)-hip[1],0]);
           p.placement='ngồi trên sàn';
+        }else if(cfg.observedLayout){
+          p.placement='Tư thế ngồi · chưa xác định ghế';
         }else{
           const id=p.id+'-G';
           const infChair={id,class:'chair',name:'Ghế ước lượng',score:.5,inferredSeat:true,semanticSource:true,
@@ -2214,7 +2233,7 @@ function placeInRoom(items,cfg,room){
     moveItem(p,[dx,0,dz]);
     if(p.seatedOn){
       const st=allSeatsAndObjs().find(x=>x.id===p.seatedOn&&(x.class==='chair'||x.inferredSeat));
-      if(st){st.x+=dx;st.z+=dz;st.depth=Math.max(.2,-st.z);}
+      if(st&&!cfg.observedLayout){st.x+=dx;st.z+=dz;st.depth=Math.max(.2,-st.z);}
     }
   };
 
@@ -2276,7 +2295,7 @@ function placeInRoom(items,cfg,room){
     const allPlaced=[...persons,...objects,...added];
     // 3a. Wall-mounted windows/doors/paintings/screens flush onto nearest wall; floor furniture clamped by full rotated half-extents.
     for(const o of allPlaced){
-      if(o.class==='person'||o.inferredSeat)continue;
+      if(o.class==='person'||o.inferredSeat||o.layoutPlaced)continue;
       const isWallMount=C.WALL_MOUNTED_CLASSES.has(o.class)&&(o.class!=='clock'||o.y>floorY+1.1*s);
       if(isWallMount){
         const dLeft=Math.abs(o.x-B.leftX),dRight=Math.abs(o.x-B.rightX),dBack=Math.abs(o.z-B.backZ);
@@ -2411,6 +2430,8 @@ function placeInRoom(items,cfg,room){
       o.depth=Math.max(.2,-o.z);
       o.supportedBy=bestTable.id;
       o.placement=`trên ${bestTable.name||bestTable.class} ${bestTable.id}`;
+    }else if(cfg.observedLayout){
+      o.placement='Chưa xác định mặt đỡ';
     }else if((o.y>floorY+.14||['laptop','tv','keyboard','mouse'].includes(o.class))&&o.class!=='pillow'){
       // Never allow laptop/monitor/cup/book to float or drop onto the bare floor: reuse or infer a grounded desk,
       // while still blocking close-up foreground tables and high wall-mounted TVs.
@@ -2456,7 +2477,7 @@ function placeInRoom(items,cfg,room){
     if(p.posture?.support!=='sitting'||p.posture?.style?.seat==='floor'||p.proxy)continue;
     if(p.viewpoint&&/Cận cảnh/.test(p.viewpoint.framing))continue;
     const activeWork=p.posture?.style?.trunk==='cúi về trước'&&p.viewpoint?.gestures?.includes('Tay thao tác phía trước');
-    if(!activeWork)continue;
+    if(!activeWork||cfg.observedLayout)continue;
     const k=p.points||[];
     const wrists=[9,10].map(i=>k[i]).filter(q=>q?.score>=.42&&q.world?.every(Number.isFinite));
     if(!wrists.length)continue;

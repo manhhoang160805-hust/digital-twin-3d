@@ -209,7 +209,7 @@ function fuse2DWithCached3D(live2D,cached){
       return {...k,local3D:{...c.local3D}};
     }
     if(!CVCore.valid(k,.32)&&CVCore.valid(c,.45)){
-      return {...c,score:Math.min(c.score,.72)};
+      return {...c,inferred:true,score:Math.min(c.score,.72)};
     }
     return {...k};
   });
@@ -223,7 +223,7 @@ function fuse2DWithCached3D(live2D,cached){
     }
   }
   if(cnt>0){dx/=cnt;dy/=cnt;}
-  const fused33=cached.landmarks33?cached.landmarks33.map(p=>({...p,x:p.x+dx,y:p.y+dy})):null;
+  const fused33=cached.landmarks33?cached.landmarks33.map(p=>({...p,inferred:true,x:p.x+dx,y:p.y+dy})):null;
   return {
     ...live2D,
     keypoints:fused17,
@@ -317,10 +317,8 @@ onmessage=async({data:m})=>{
             }else if(t.pose){
               out.push(fuse2DWithCached3D(t.pose,findCached3D(t.bbox,start)));
             }
-          }else{
-            const cached=findCached3D(t.bbox,start);
-            if(t.pose)out.push(fuse2DWithCached3D(t.pose,cached));
-            else if(cached)out.push(cached);
+          }else if(t.pose){
+            out.push(fuse2DWithCached3D(t.pose,findCached3D(t.bbox,start)));
           }
         }
         const deduped=CVCore.dedupePeople(out.map(r=>({...r,bbox:CVCore.bboxFromPose(r.keypoints)||[0,0,1,1]})));
@@ -492,13 +490,13 @@ onmessage=async({data:m})=>{
         const rb=CVCore.bboxFromPose(r.keypoints);
         return rb&&(CVCore.iou(rb,b)>.28||CVCore.overlapFraction(rb,b)>.58);
       });
-      let addedRoi=0;
+      let roiAttempts=0;
       for(const b of boxes.sort((a,c)=>c[2]*c[3]-a[2]*a[3])){
-        if(addedRoi>=(isStill?6:1))break;
+        if(roiAttempts>=(isStill?6:1))break;
         if(covered(b))continue;
         closeUpSticky=0;
-        const roi=await inferPersonROI(m.bitmap,b,m.timestamp+.5+addedRoi*.05,isStill,activePose);
-        if(roi&&!covered(b)){upsertRoiCache(roi,start);result.push({...roi,fromDetectorBox:true});addedRoi++;}
+        const roi=await inferPersonROI(m.bitmap,b,m.timestamp+.5+roiAttempts++*.05,isStill,activePose);
+        if(roi&&!covered(b)){upsertRoiCache(roi,start);result.push({...roi,fromDetectorBox:true});}
       }
     }
 

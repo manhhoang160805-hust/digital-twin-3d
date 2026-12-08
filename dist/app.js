@@ -1,8 +1,16 @@
-import {createRenderer} from './renderer.js?v=27';
-import {fitFloor,projectFloor,floorCameraFrame,anchorStandingPerson} from './floor-map.js?v=27';
+import {createRenderer} from './renderer.js?v=30';
+import {imageCanvas,personMask,maskedLayer,addBackgroundChanges,observedSurface,observedPLY,roomPoint,cameraRegistration,registeredImage} from './observed-room.js';
+import {buildVolumeRoom} from './volume-room.js';
+import {buildVolumePeople} from './volume-people.js';
+import {sampleVolumeShirts} from './volume-appearance.js';
+import {fusePersonObservations} from './volume-observations.js';
+import {fitVisibleFloor,alignRoomDepth} from './volume-depth.js';
+import {fuseRoomDetections,foregroundFillsRoom} from './room-scan.js';
+import {volumeRows,volumeGraph,volumePLY,checkVolumeLayout,checkObservedFurniture} from './volume-state.js';
+import {fitFloor,projectFloor,checkFloorLandmark,floorCameraFrame,anchorStandingPerson} from './floor-map.js?v=28';
 const $=id=>document.getElementById(id),C=CVCore,TWIN=globalThis.TwinEngine,clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
 const names={
-  person:'Người',chair:'Ghế',laptop:'Laptop',bottle:'Chai',cup:'Cốc','dining table':'Bàn',
+  person:'Người',chair:'Ghế',computer:'Thiết bị máy tính',laptop:'Laptop',bottle:'Chai',cup:'Cốc','dining table':'Bàn',
   desk:'Bàn làm việc',couch:'Sofa',tv:'Màn hình',book:'Sách','cell phone':'Điện thoại',
   backpack:'Ba lô',handbag:'Túi xách','potted plant':'Cây',kite:'Diều',bed:'Giường',dog:'Chó',cat:'Mèo',
   tie:'Cà vạt',keyboard:'Bàn phím',mouse:'Chuột',clock:'Đồng hồ',refrigerator:'Tủ lạnh',
@@ -29,6 +37,10 @@ const twinStore=new TWIN.TwinStateStore({thingId:'org.spatiallab:room-main'});
 
 let mode='demo',stream=null,session=0,requestId=0;
 let pendingPoseFrame=null,pendingRoomScan=null,lastPoseSourceFrame=null,lastDrawnPose=null;
+let frameClock=new TWIN.SourceFrameClock(),lastObjectFrame=null,lastFullObjectFrame=null,lastSampleFrame=null,lastBodyFrame=null;
+let roomScanView=null;
+let roomDetectorOwner=null,liveObjectFlight=null;
+let lastSceneUpdateAt=0;
 let poseWorker=null,poseLoading=null,poseReady=false,posePending=null,abortPoseInit=null,workerBackend='';
 let objWorker=null,objLoading=null,objReady=false,objectReady=false,objPending=null,abortObjInit=null,objBackend='';
 let sourceW=640,sourceH=480,renderer=null,items=[],lastSceneGraph={nodes:[],edges:[]},selection=null,groundOffset=0,lastGroundInfo=null,lastList=0,uiTab='studio',activeSampleId=null,floorplanHits=[];
@@ -63,6 +75,12 @@ function liveFeedDimensions(src){
   return [src.videoWidth||src.naturalWidth||src.width||0,src.videoHeight||src.naturalHeight||src.height||0];
 }
 
+function sampleSourceFrame(src,now=performance.now()){
+  if(!src)return null;
+  const id=cameraKind==='phone'?phoneSeq:(src.getVideoPlaybackQuality?.().totalVideoFrames||src.currentTime);
+  return frameClock.sample(id,now,cameraKind==='videofile'?src.currentTime:null);
+}
+
 function getSnapshotImageData(){
   if(snapshot&&mode!=='demo'&&(mode==='image'||frozen)){
     if(!snapshot._imageData){
@@ -79,6 +97,9 @@ function sampleLiveVideoFrame(now){
   const v=getLiveFeedSource();
   const [vw,vh]=liveFeedDimensions(v);
   if(!v||!vw||!vh||now-lastLiveSampleAt<550)return liveSampleData;
+  const frame=sampleSourceFrame(v,now);
+  if(frame&&frame===lastSampleFrame)return liveSampleData;
+  lastSampleFrame=frame;
   lastLiveSampleAt=now;
   try{
     const w=192,h=Math.max(96,Math.round(192*vh/vw));
@@ -87,7 +108,14 @@ function sampleLiveVideoFrame(now){
     const ctx=liveSampleCanvas.getContext('2d',{willReadFrequently:true});
     ctx.drawImage(v,0,0,w,h);
     liveSampleData=ctx.getImageData(0,0,w,h);
-    const pBoxesNow=people.tracks.map(p=>p.bbox?p.bbox.map((val,idx)=>idx%2===0?val/sourceW*w:val/sourceH*h):null).filter(Boolean);
+    const recentBoxes=volumeExposure?.room===depthCloud&&volumeExposure?.frame&&
+      (cameraKind==='videofile'?Math.abs(v.currentTime-volumeExposure.frame.mediaTimeS)<1.2:
+        now-volumeExposure.frame.observedAtMs<1200)?volumeExposure.rows:[];
+    const pBoxesNow=[...people.tracks,...recentBoxes].map(p=>p.bbox?p.bbox.map((val,idx)=>idx%2===0?val/sourceW*w:val/sourceH*h):null).filter(Boolean);
+    if(roomScanView){
+      const change=roomScanView.detector.evaluate(liveSampleData.data,w,h,pBoxesNow);
+      if(change.recalibrate||Math.abs(vw/vh/roomScanView.aspect-1)>.015)roomScanView.moved=true;
+    }
     if(twinStore.roomLocked&&!bgRoomBusy){
       twinStore.cleanPlate.update(liveSampleData.data,w,h,pBoxesNow);
       if(twinStore.cleanPlate.frames<=3||twinStore.cleanPlate.frames%2===0){
@@ -103,12 +131,17 @@ function sampleLiveVideoFrame(now){
       const pBoxes=pBoxesNow;
       const driftRes=twinStore.drift.evaluate(liveSampleData.data,w,h,pBoxes);
       if(driftRes.recalibrate&&(surveyModel||surveyPoints))resetFloorSurvey('Góc nhìn đã thay đổi. Chụp và chọn lại mốc sàn.');
-      if(driftRes.sceneCut&&$('auto-twin-room')?.checked&&!bgRoomBusy&&!analyzing&&!liveDepth){
+      // A foreground person or a seek can change much of the image while
+      // the same windows, ceiling and screen rows are still in view.
+      const driftNeedsRoom=twinStore.roomLocked&&(driftRes.recalibrate||driftRes.sceneCut)&&
+        $('auto-twin-room')?.checked&&!pendingRoomScan&&!bgRoomBusy&&!analyzing&&!liveDepth&&
+        !(snapshot?.roomEvidence?.prepared&&cameraRegistration(v,snapshot));
+      if(driftNeedsRoom&&driftRes.sceneCut){
         people.tracks=[];things.tracks=[];
         twinStore.cleanPlate.reset();twinStore.staticMap.clear();
         twinStore.pushEvent('room',`Phát hiện chuyển cảnh video (lệch ${Math.round(driftRes.drift*100)}%) · tự dựng lại phòng 3D`);
         calibrateRoomInBackground(session,'scene-cut');
-      }else if(twinStore.roomLocked&&driftRes.recalibrate&&$('auto-twin-room')?.checked&&!bgRoomBusy&&!analyzing&&!liveDepth){
+      }else if(driftNeedsRoom){
         const kindLabel=driftRes.motionKind==='pan'?'lia camera':'đổi góc camera';
         twinStore.pushEvent('room',`Phát hiện ${kindLabel} (lệch nền ${Math.round(driftRes.drift*100)}%) · tự cập nhật lại phòng 3D ngầm`);
         calibrateRoomInBackground(session,driftRes.motionKind==='pan'?'camera-pan':'camera-drift');
@@ -131,9 +164,12 @@ function tab(id){
 document.querySelectorAll('[data-tab]').forEach(e=>e.onclick=()=>tab(e.dataset.tab));
 
 let surveyModel=null,surveyPoints=null,surveyAspect=0;
+let pendingLandmark=null;
 const floorSteps=['gần trái','gần phải','xa phải','xa trái','giao hai đường chéo'];
 function resetFloorSurvey(message='Bật camera hoặc mở ảnh để hiệu chuẩn.'){
   surveyModel=null;surveyPoints=null;surveyAspect=0;
+  pendingLandmark=null;$('floor-checks').hidden=true;$('check-result').textContent='';
+  $('check-x').value='';$('check-z').value='';
   $('floor-plan-metric').hidden=true;
   $('floor-note').textContent=message;$('floor-pick').hidden=true;$('floor-readings').textContent='';
 }
@@ -151,10 +187,32 @@ $('floor-start').onclick=()=>{
   canvas.width=w;canvas.height=h;canvas.getContext('2d').drawImage(src,0,0,w,h);
   surveyAspect=w/h;surveyPoints=[];canvas.hidden=false;
 };
+$('check-start').onclick=()=>{
+  if(!surveyModel)return;
+  const x=$('check-x').valueAsNumber,z=$('check-z').valueAsNumber;
+  pendingLandmark=null;
+  if(!Number.isFinite(x)||!Number.isFinite(z)||x<0||z<0||x>surveyModel.width||z>surveyModel.depth){
+    $('check-result').textContent='Nhập tọa độ nằm trong vùng sàn đã đo.';return;
+  }
+  pendingLandmark={x,z};$('floor-pick').hidden=false;
+  $('check-result').textContent='Bấm vị trí mốc trên ảnh bên dưới.';
+};
 $('floor-pick').onclick=event=>{
-  if(!surveyPoints)return;
+  if(!surveyPoints&&!pendingLandmark)return;
   const canvas=$('floor-pick'),rect=canvas.getBoundingClientRect();
   const u=(event.clientX-rect.left)/rect.width,v=(event.clientY-rect.top)/rect.height;
+  if(pendingLandmark){
+    const {x,z}=pendingLandmark;
+    const check=checkFloorLandmark(surveyModel,x,z,u,v,canvas.width,canvas.height);
+    if(!check){$('check-result').textContent='Điểm ảnh nằm ngoài vùng hiệu chuẩn. Chọn lại.';return;}
+    pendingLandmark=null;
+    const checks=surveyModel.checks;
+    const previous=checks.findIndex(p=>p.x===x&&p.z===z);
+    if(previous>=0)checks[previous]=check;else checks.push(check);
+    const rms=Math.sqrt(checks.reduce((sum,p)=>sum+p.errorM**2,0)/checks.length);
+    $('check-result').textContent=`Mốc (${x}, ${z}) lệch ${(check.errorM*100).toFixed(1)} cm · ${check.errorPx.toFixed(1)} px ảnh gốc. RMS ${checks.length} mốc: ${(rms*100).toFixed(1)} cm.`;
+    canvas.hidden=true;updateFloorReadings();return;
+  }
   surveyPoints.push([u,v]);
   const ctx=canvas.getContext('2d');
   ctx.fillStyle='#ffc400';ctx.beginPath();ctx.arc(u*canvas.width,v*canvas.height,Math.max(3,canvas.width*.006),0,2*Math.PI);ctx.fill();
@@ -165,7 +223,8 @@ $('floor-pick').onclick=event=>{
   if(error>Math.min(.2,Math.min(model?.width??1,model?.depth??1)*.1)){
     resetFloorSurvey('Các mốc chưa khớp. Kiểm tra thứ tự góc và chọn đúng tâm thực trên sàn.');return;
   }
-  surveyModel={...model,corners:surveyPoints.slice(0,4),aspect:surveyAspect,centerCheckErrorM:error};
+  surveyModel={...model,corners:surveyPoints.slice(0,4),aspect:surveyAspect,centerCheckErrorM:error,checks:[]};
+  $('floor-checks').hidden=false;
   surveyModel.cameraFrame=floorCameraFrame(model,surveyAspect,cfg().fov);
   surveyPoints=null;canvas.hidden=true;
   $('floor-note').textContent=`Sai số tại mốc tâm: ${(error*100).toFixed(1)} cm. Tọa độ tính từ góc gần trái.`;
@@ -193,6 +252,13 @@ function updateFloorReadings(){
   ctx.fillStyle='#101a21';ctx.fillRect(0,0,w,h);
   ctx.strokeStyle='#688592';ctx.strokeRect(left,bottom-scale*surveyModel.depth,scale*surveyModel.width,scale*surveyModel.depth);
   ctx.fillStyle='#afc4cc';ctx.fillText('Gần trái (0, 0)',left,bottom+15);
+  for(const check of surveyModel.checks){
+    const p=projectFloor(surveyModel,check.u,check.v);
+    if(!p)continue;
+    const x=left+check.x*scale,y=bottom-check.z*scale;
+    ctx.strokeStyle='#ffc65a';ctx.strokeRect(x-3,y-3,6,6);
+    ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(left+p.x*scale,bottom-p.z*scale);ctx.stroke();
+  }
   for(const o of items){
     const p=o.floorPositionM;if(!p)continue;
     const x=left+p.x*scale,y=bottom-p.z*scale;
@@ -201,9 +267,189 @@ function updateFloorReadings(){
   }
 }
 
+let activeVideo=null;
+let foregroundStamp=null,observedRoomKind=null;
+let volumePeople={entities:[],parts:[],unplaced:[]},volumeExposure=null;
+let volumeMeasurements=null;
+const volumeTracker=new C.Tracker('V',2400);
+function currentVolumeRoom(){
+  if(replayActive)return twinStore.history[replayIndex]?.volumeRoom||null;
+  return depthCloud?.volumeRoom||null;
+}
+function showObservedPeople(canvas,mask,frame){
+  if(observedMode()==='volume'||!depthCloud?.observed||!mask||!canvas)return;
+  if(foregroundStamp&&frame?.observedAtMs<foregroundStamp.observedAtMs)return;
+  let registration=null;
+  if(snapshot?.roomEvidence?.prepared){
+    const v=$('video');
+    const allowedLag=v.paused ? .08 : 2;
+    if(v.seeking||frame?.mediaTimeS!=null&&Math.abs(frame.mediaTimeS-v.currentTime)>allowedLag)return;
+    registration=cameraRegistration(canvas,snapshot);
+    if(!registration)return;
+    canvas=registeredImage(canvas,registration);mask=registeredImage(mask,registration);
+    addBackgroundChanges(canvas,snapshot,mask);
+  }
+  const layer=maskedLayer(canvas,mask,true);
+  const surface=observedSurface(layer,depthField,cfg(),depthCloud.camPitch||0,true);
+  depthCloud.foreground=surface;depthCloud.registration=registration;
+  renderer?.setObservedPeople(surface,registration);
+  foregroundStamp=frame||null;
+}
+function observedMode(){
+  const value=$('depth-mode').value;
+  if(value==='volume'&&replayActive&&!currentVolumeRoom())return 'architectural';
+  if(value==='observed'&&(mode==='demo'||replayActive||(!depthCloud&&mode==='camera'&&!$('auto-twin-room').checked)))return 'architectural';
+  return value;
+}
+function waitingForRoom(){
+  return mode==='camera'&&!frozen&&!liveDepth&&$('auto-twin-room').checked&&!twinStore.roomLocked;
+}
+
+let personRangeSample=null,rangeStartedAt=-Infinity,rangePending=false;
+async function updatePersonRanges(exposure,canvas,token){
+  if(rangePending||depthTask||bgRoomBusy||analyzing||liveDepth||!canvas||!exposure.rows.length||
+    exposure.room?.volumeRoom?.source!=='relative-depth'||observedMode()!=='volume')return;
+  const now=performance.now();
+  if(now-rangeStartedAt<1250&&!$('video').paused)return;
+  rangeStartedAt=now;rangePending=true;
+  const ref=depthField,plate=snapshot,config={width:canvas.width,height:canvas.height};
+  try{
+    const m=cameraRegistration(canvas,plate);
+    if(!m)return;
+    const bitmap=await createImageBitmap(canvas);
+    if(depthTask||bgRoomBusy||exposure.room!==depthCloud||token!==session){bitmap.close();return;}
+    const raw=await depthRequest(bitmap,token,true);
+    if(token!==session||ref!==depthField||exposure.room!==depthCloud)return;
+    const field=alignRoomDepth(C.normalizeDepth(raw.values,raw.width,raw.height),ref,m,exposure.rows,config);
+    if(!field)return;
+    const rows=exposure.rows.map(o=>({id:o.id,bbox:o.bbox,depth:C.sampleObjectDepth(field,o,config)}));
+    personRangeSample={room:exposure.room,frame:exposure.frame,rows,registration:m};
+    refresh(true);
+  }catch{}finally{
+    rangePending=false;
+    if(token===session&&cameraKind==='videofile'&&$('video').paused&&volumeExposure?.room===depthCloud&&volumeExposure.frame!==exposure.frame)
+      updatePersonRanges(volumeExposure,volumeExposure.canvas,token);
+  }
+}
+
+function collectVolumeExposure(message,frame,room){
+  if(frame?.sourceFrame==null||room!==depthCloud)return;
+  const video=cameraKind==='videofile'?$('video'):null;
+  if(video&&(video.seeking||Math.abs(video.currentTime-frame.mediaTimeS)>(video.paused ? .09 : 2)))return;
+  const detections=C.nms(message.result.filter(o=>o.class==='person'&&o.score>=.30&&o.bbox?.length===4),.52);
+  volumeTracker.update(detections,frame.observedAtMs,{still:true});
+  const rows=volumeTracker.tracks.filter(o=>o.seen===frame.observedAtMs&&!o.missed).map(o=>({
+    id:o.id,class:'person',bbox:[...o.bbox],polygon:o.polygon,score:o.score,track_id:o.track_id
+  }));
+  if(message.imageCanvas&&rows.length&&$('toggle-sampled-color').checked){
+    const c=message.imageCanvas,scale=Math.min(1,320/Math.max(c.width,c.height));
+    const thumb=imageCanvas(c,Math.max(1,Math.round(c.width*scale)),Math.max(1,Math.round(c.height*scale)));
+    const pixels=thumb.getContext('2d').getImageData(0,0,thumb.width,thumb.height);
+    const colors=sampleVolumeShirts(detections,pixels,c.width,c.height);
+    for(const row of rows)row.sampledPalette=colors.get(row.polygon);
+  }
+  const registration=room?.volumeRegistered&&message.imageCanvas?cameraRegistration(message.imageCanvas,snapshot):null;
+  volumeExposure={room,frame,rows,registration,canvas:message.imageCanvas};
+  if(room)updatePersonRanges(volumeExposure,message.imageCanvas,session);
+}
+
+function volumeObservations(now){
+  const video=cameraKind==='videofile'&&mode==='camera'&&!frozen;
+  const sameExposure=(frame,ttl)=>Boolean(frame&&(video
+    ?!$('video').seeking&&Math.abs($('video').currentTime-frame.mediaTimeS)<($('video').paused ? .09 : ttl/1000)
+    :now-frame.observedAtMs<ttl));
+  const live=mode==='camera'&&!frozen&&!liveDepth;
+  const poseFrame=pendingPoseFrame||lastDrawnPose;
+  const poses=(!live||sameExposure(poseFrame,1500))?people.tracks.filter(p=>!p.missed&&!p.predicting&&
+    (!live||video&&$('video').paused||now-p.seen<1500)):[];
+  const exposure=volumeExposure;
+  if(!live||exposure?.room!==depthCloud||!sameExposure(exposure?.frame,2000)){
+    const boxes=live?[]:rawFull.length?C.wbf([...rawFull,...tiles.flatMap(t=>t.result)],.40)
+      .filter(d=>d.class==='person'&&d.score>=.30).map((d,i)=>({...d,id:'D'+(i+1)})):
+      things.tracks.filter(d=>d.class==='person'&&!d.missed);
+    if(!live&&boxes.length&&snapshot&&$('toggle-sampled-color').checked){
+      const cache=snapshot._volumeShirts;
+      if(cache?.full!==rawFull||cache.tileCount!==tiles.length){
+        const w=Math.min(320,snapshot.width),thumb=imageCanvas(snapshot,w,Math.round(w*snapshot.height/snapshot.width));
+        const image=thumb.getContext('2d').getImageData(0,0,thumb.width,thumb.height);
+        snapshot._volumeShirts={full:rawFull,tileCount:tiles.length,colors:sampleVolumeShirts(boxes,image,snapshot.width,snapshot.height)};
+      }
+      for(const o of boxes)o.sampledPalette=snapshot._volumeShirts.colors.get(o.polygon);
+    }
+    return {rows:fusePersonObservations(poses,boxes,C),detectionCount:live?null:boxes.length,
+      frame:live&&sameExposure(poseFrame,1500)?poseFrame:null,registration:poseFrame?.volumeRegistration};
+  }
+  const rows=fusePersonObservations(poses,exposure.rows,C);
+  return {rows,frame:exposure.frame,registration:exposure.registration,detectionCount:exposure.rows.length};
+}
+
+function rebuildVolumeRoom(config,manifest,objects){
+  depthCloud.volumeRegistered=Boolean(manifest?.volumeLayout);
+  depthCloud.volumeRoom=buildVolumeRoom({field:depthField,config,cloud:depthCloud,
+    manifest,semantic:semanticResult,imageData:snapshot?._imageData,objects});
+  depthCloud.volumeRoom.fit=checkVolumeLayout(depthCloud.volumeRoom,manifest?.volumeLayout,depthField);
+  if(!manifest?.volumeLayout)depthCloud.volumeRoom.observedFit=checkObservedFurniture(depthCloud.volumeRoom,config.width,config.height);
+  volumeMeasurements=null;
+}
+
+function refreshVolume(now,force){
+  const config=cfg(),room=depthCloud?.volumeRoom;
+  const observationSet=volumeObservations(now);
+  if(room?.source==='relative-depth'){
+    const still=mode==='image'||frozen;
+    const recent=personRangeSample?.room===depthCloud&&observationSet.frame&&
+      (cameraKind==='videofile'?Math.abs(personRangeSample.frame.mediaTimeS-observationSet.frame.mediaTimeS)<1.4:
+        Math.abs(personRangeSample.frame.observedAtMs-observationSet.frame.observedAtMs)<1400);
+    observationSet.rows=observationSet.rows.map(o=>{
+      const prior=recent&&personRangeSample.rows.find(p=>p.id===o.id&&C.iou(p.bbox,o.bbox)>.65);
+      const d=still?(o.polygon?.length?C.sampleObjectDepth(depthField,o,config):
+        C.samplePersonDepth(depthField,o.keypoints,config)):prior?.depth;
+      return {...o,foregroundDepth:d||null,viewpoint:o.viewpoint||(o.keypoints?C.analyzeHuman360(o,config):null)};
+    });
+    if(!still&&recent)observationSet.registration??=personRangeSample.registration;
+  }
+  const requireRegistration=depthCloud?.volumeRegistered&&mode==='camera'&&!frozen&&!liveDepth;
+  volumePeople=room?buildVolumePeople({room,items:observationSet.rows,config:{...config,
+    registration:observationSet.registration,requireRegistration}}):{entities:[],parts:[],unplaced:observationSet.rows.map(o=>({id:o.id,reason:'room-pending'}))};
+  const observedById=new Map(observationSet.rows.map(o=>[o.id,o]));
+  for(const p of volumePeople.unplaced){
+    const o=observedById.get(p.id);
+    if(o)Object.assign(p,{class:'person',name:'Người',bbox:o.bbox,score:o.score});
+  }
+  volumePeople.observationTimeS=observationSet.frame?.mediaTimeS??null;
+  volumePeople.detectedBoxes=observationSet.detectionCount??null;
+  volumePeople.registrationSupport=observationSet.registration?.support??null;
+  items=volumeRows(room,volumePeople,config,observationSet.rows);
+  if(surveyModel&&Math.abs(config.width/config.height-surveyAspect)<=surveyAspect*.015){
+    for(const o of items)if(o.class==='person'&&o.support==='standing'&&o.keypoints){
+      const p={...o,posture:{support:'standing'}};
+      anchorStandingPerson(p,surveyModel,null,config);
+      o.floorPositionM=p.floorPositionM;
+    }
+  }
+  lastSceneGraph=volumeGraph(items);
+  if(!items.some(o=>o.id===selection))selection=items.find(o=>o.class==='desk'||o.class==='monitor')?.id||items[0]?.id||null;
+  const live=mode==='camera'&&!frozen&&!liveDepth;
+  const observation=live?poseObservation(now):null;
+  twinStore.updateFrame(items,lastSceneGraph,now,{live:live&&Boolean(lastPoseSourceFrame!=null||lastObjectFrame),
+    observation,poseMs:poseLatency,poseRate:poseRateNum});
+  const record=twinStore.history.at(-1);
+  if(record?.t===now){record.volumeRoom=room;record.volumePeople=volumePeople;}
+  renderer?.update(items,{selected:selection,depthMode:'volume',volumeRoom:room,volumePeople,config,
+    background:false,models:$('models').checked,roomShell:$('toggle-room').checked,
+    grid:$('grid').checked,wire:$('wire').checked,isolate:$('isolate').checked,
+    labels:$('toggle-labels').checked,liveInterpolate:live,onDrawn:live?pendingPoseFrame?.onDrawn:null});
+  if(mode!=='demo')$('scene-type').textContent=sceneDescription();
+  updateFloorReadings();updateList(force);drawOverlay();drawFloorplan();renderTwinTelemetry(force);
+}
+
 function stop(){
+  activeVideo=null;foregroundStamp=null;observedRoomKind=null;
+  volumePeople={entities:[],parts:[],unplaced:[]};volumeExposure=null;personRangeSample=null;volumeMeasurements=null;volumeTracker.clear();
   resetFloorSurvey();
   pendingPoseFrame=null;pendingRoomScan=null;lastPoseSourceFrame=null;lastDrawnPose=null;
+  frameClock=new TWIN.SourceFrameClock();lastObjectFrame=lastFullObjectFrame=lastSampleFrame=lastBodyFrame=null;
+  roomScanView=null;roomDetectorOwner=null;liveObjectFlight=null;
   poseLatency=objLatency=e2eLatency=0;
   liveSceneBusy=false;bgRoomBusy=false;clearTimeout(bgRoomTimer);bgRoomTimer=null;
   clearInterval(videoPreviewTimer);videoPreviewTimer=null;
@@ -506,6 +752,7 @@ function demo(){
   depthField=demoScene.field;
   depthCloud=demoScene.cloud;
   semanticResult=demoScene.sem;
+  rebuildVolumeRoom(cfg(),null,demoObjs.map(o=>C.lift(o,cfg(),groundOffset,depthField)));
   snapshotTime=new Date().toISOString();
   renderer?.setDepthScene(depthCloud);
   $('export-ply').disabled=false;
@@ -523,7 +770,9 @@ function updateList(force){
   lastList=performance.now();
   const displayedPeople=items.filter(x=>x.class==='person');
   const held=displayedPeople.filter(p=>p.stale||p.predicting).length;
-  $('people-count').textContent=String(displayedPeople.length-held);
+  const observed=replayActive?twinStore.history[replayIndex]?.observation:twinStore.observation;
+  const unplaced=observedMode()==='volume'?volumePeople.unplaced.length:0;
+  $('people-count').textContent=observed?.occupancyAvailable===false&&!(observedMode()==='volume'&&volumePeople.detectedBoxes!=null)?'—':String(displayedPeople.length-held+unplaced);
   $('held-count').textContent=held?`Giữ dấu ${held}`:'';
   const ids=new Set(items.map(o=>o.id));
   for(const row of [...$('object-list').children])if(!ids.has(row.dataset.id))row.remove();
@@ -549,21 +798,26 @@ function updateList(force){
     const subText=o.class==='person'
       ?`${o.posture?.label||'Chưa rõ'}${o.placement?' · '+o.placement:''}`
       :(o.inferredSeat?'Ghế suy từ dáng ngồi':o.inferredTable?'Bàn suy đỡ vật thể':o.unknownObject?'Khối 3D từ độ sâu':o.semanticSource?'Nội thất ngữ nghĩa':'Vật thể')+(o.placement?' · '+o.placement:'')+(o.tile?' · quét vùng':'');
-    row.querySelector('small').textContent=subText+(o.predicting?' · dự đoán động học':o.stale?' · tạm mất dấu':'');
-    row.querySelector('.score').textContent=Math.round((o.score||0)*100)+'%';
+    const lastSeen=o.persisted&&Number.isFinite(o.lastObservedAtMs)
+      ?` · thấy cách đây ${(Math.max(0,(replayActive?twinStore.history[replayIndex]?.t:performance.now())-o.lastObservedAtMs)/1000).toFixed(1)} s`:'';
+    row.querySelector('small').textContent=o.volumeEntity?(o.class==='person'?(o.seatId?'Ngồi · '+o.seatId:o.support==='standing'?'Đứng trên sàn':'Phần thân thấy được · chưa rõ điểm tựa'):(o.deskId?'Thuộc bàn '+o.deskId:'Mô hình thể tích')):o.roomAnchor?o.depthMethod:subText+lastSeen+(o.predicting?' · dự đoán động học':o.stale?' · tạm mất dấu':'');
+    row.querySelector('.score').textContent=o.volumeEntity&&o.class!=='person'?'3D':Math.round((o.score||0)*100)+'%';
   }
   $('empty-objects').hidden=items.length>0;
 
   const o=items.find(x=>x.id===selection);
   if($('details').contains(document.activeElement)&&!force)return;
   $('details').replaceChildren();
+  if(o?.volumeEntity){
+    renderVolumeDetails(o);updateAnalysis();return;
+  }
   if(o){
     const h=document.createElement('b');
     h.textContent=`${o.name} ${o.id} · ${o.posture?.label||(o.inferredSeat?'Ghế hỗ trợ suy luận':o.inferredTable?'Bàn ước lượng suy luận':o.unknownObject?'Khối vật 3D nội suy từ độ sâu':o.semanticSource?'Khối nội thất ngữ nghĩa':'Mô hình vật thể 3D')}`;
     const p=document.createElement('p');
     p.textContent=o.posture
       ?o.posture.reason+(o.posture.angles?.length?' Góc gối: '+o.posture.angles.join('° / ')+'°.':'')
-      :'Định vị 3D từ chiều sâu tiền cảnh, bám mặt sàn phòng.';
+      :o.roomAnchor?'Vị trí lấy từ vùng ảnh lặp lại ở cùng chỗ qua nhiều thời điểm.':'Định vị 3D từ chiều sâu tiền cảnh, bám mặt sàn phòng.';
     const stats=document.createElement('p');
     stats.textContent=`Vị trí phòng: ${o.placement||'tọa độ tương đối'} · X ${o.x.toFixed(2)} · Y ${o.y.toFixed(2)} · Z ${o.z.toFixed(2)} (${o.w.toFixed(2)}×${o.h.toFixed(2)}×${o.d.toFixed(2)}). ${o.depthMethod||''}.`;
     $('details').append(h,p,stats);
@@ -652,7 +906,27 @@ function updateList(force){
   updateAnalysis();
 }
 
+function renderVolumeDetails(o){
+  const host=$('details'),add=(tag,value)=>{const el=document.createElement(tag);el.textContent=value;host.append(el);return el;};
+  add('b',o.name+' · '+o.id);
+  add('p',`Rộng × cao × sâu: ${o.size.map(v=>v.toFixed(2)).join(' × ')} đv. Tâm vật: (${o.center.map(v=>v.toFixed(2)).join(', ')}).`);
+  if(Number.isFinite(o.depth))add('p',`Độ sâu theo trục camera: ${o.depth.toFixed(2)} đv.`);
+  if(o.seatId||o.deskId)add('p',[o.seatId&&'Ghế '+o.seatId,o.deskId&&'Bàn '+o.deskId].filter(Boolean).join(' · '));
+  if(o.class==='person'){
+    add('p',o.support==='unknown'?'Phần cơ thể nhìn thấy được định vị bằng độ sâu trong vùng người. Chưa thấy đủ để xác định điểm tựa.':o.seatId?'Thân người ước lượng theo vị trí ghế và vùng người trong ảnh. Các chi khuất dùng tư thế ngồi.':
+      'Tư thế đứng dùng sàn và các khớp nhìn thấy hoặc tỉ lệ cơ thể ước lượng.');
+    add('p',o.headingEvidence==='workstation'?'Hướng thân giả định theo vị trí trạm máy.':
+      o.headingEvidence==='pose'?'Hướng thân ước lượng từ các khớp quan sát.':'Chưa xác định hướng thân từ khung hình này.');
+  }else if(o.evidence)add('p',o.evidence);
+  const ref=items.find(item=>item.id===volumeMeasurements);
+  if(ref&&ref.id!==o.id)add('p',`Khoảng cách tâm ${ref.id} ↔ ${o.id}: ${Math.hypot(...o.center.map((v,i)=>v-ref.center[i])).toFixed(2)} đv.`);
+  if(ref?.id===o.id)add('p','Chọn vật khác trong cảnh hoặc danh sách để đo khoảng cách giữa hai tâm.');
+  const button=add('button',ref?.id===o.id?'Bỏ mốc đo':'Đo từ vật này');
+  button.type='button';button.onclick=()=>{volumeMeasurements=ref?.id===o.id?null:o.id;refresh(true);};
+}
+
 function refresh(force=false){
+  lastSceneUpdateAt=performance.now();
   if(liveSceneBusy)return;
   const now=performance.now();
 
@@ -663,6 +937,7 @@ function refresh(force=false){
     const idx=clamp(replayIndex,0,twinStore.history.length-1);
     const snapFrame=twinStore.history[idx];
     items=snapFrame.items;
+    if(snapFrame.volumePeople)volumePeople=snapFrame.volumePeople;
     lastSceneGraph={nodes:[],edges:snapFrame.edges||[]};
     const config=cfg();
     renderer?.update(items,{
@@ -673,7 +948,8 @@ function refresh(force=false){
       config:{...config,groundOffset},
       predicted:$('predicted').checked,
       models:$('models').checked,
-      depthMode:$('depth-mode').value,
+      depthMode:observedMode(),
+      volumeRoom:snapFrame.volumeRoom,volumePeople:snapFrame.volumePeople,
       isolate:$('isolate').checked,
       labels:$('toggle-labels')?.checked!==false,
       sampledColors:$('toggle-sampled-color')?.checked!==false,
@@ -699,14 +975,24 @@ function refresh(force=false){
     things.expire(now);
     sampleLiveVideoFrame(now);
   }
+  if(observedMode()==='volume'){
+    refreshVolume(now,force);return;
+  }
 
+  if(foregroundStamp&&isLiveCam){
+    const current=sampleSourceFrame(getLiveFeedSource(),now);
+    const stale=cameraKind==='videofile'&&current?.mediaTimeS!=null&&foregroundStamp.mediaTimeS!=null
+      ?Math.abs(current.mediaTimeS-foregroundStamp.mediaTimeS)>2.5
+      :now-foregroundStamp.observedAtMs>Math.max(2500,things.ttl);
+    if(stale){if(depthCloud)depthCloud.foreground=null;renderer?.setObservedPeople(null);foregroundStamp=null;}
+  }
   const config=cfg();
   if(mode!=='demo')$('scene-type').textContent=sceneDescription();
 
-  const ps=C.dedupePeople(people.tracks.filter(t=>t.score>=.20));
+  const ps=waitingForRoom()?[]:C.dedupePeople(people.tracks.filter(t=>t.score>=.20));
   const userThresh=+$('threshold').value/100;
   const objThresh=(mode==='image'||frozen)?Math.min(userThresh,.30):userThresh;
-  const detFiltered=C.filterObjects(things.tracks,objThresh);
+  const detFiltered=waitingForRoom()?[]:C.filterObjects(things.tracks,objThresh);
   const detObjects=detFiltered.filter(t=>t.class!=='person');
   const association=C.associatePersonDetections(ps,C.dedupePeople(detFiltered.filter(t=>t.class==='person')));
   const allPeopleTracks=[...ps,...association.extra];
@@ -736,6 +1022,17 @@ function refresh(force=false){
     };
   });
 
+  const layoutCfg={...liftCfg,observedLayout:mode!=='demo'};
+  const map=twinStore.staticMap;
+  const furniture=liftedObjs.filter(o=>map.accepts(o));
+  const grounded=Reconstruction.placeInRoom(furniture,layoutCfg,liftRoom);
+  const mapping=isLiveCam&&twinStore.roomLocked;
+  if(mapping)map.ingest(grounded,now);
+  const recorded=depthCloud?.roomAnchors||[];
+  const matched=o=>recorded.some(a=>(a.class===o.class||a.class==='computer'&&['laptop','tv','screen'].includes(o.class))&&C.iou(a.bbox,o.bbox)>.42);
+  const estimated=mapping?map.getPersistedMissing([],now):grounded.map(o=>({...o,layoutPlaced:true}));
+  const fixed=[...recorded,...estimated.filter(o=>!matched(o))];
+  const sceneObjects=[...fixed,...liftedObjs.filter(o=>!map.accepts(o)&&!matched(o))];
   const floorReliable=Boolean(gEst?.reliable||depthCloud?.roomShell?.confirmed?.floor);
   const staleMs=Math.max(980,poseLatency*2.6+200);
   const liftedPeople=allPeopleTracks.map(t=>{
@@ -749,7 +1046,7 @@ function refresh(force=false){
       o.stale=false;o.predicting=false;
     }
     if(!o.keypoints){
-      const nearSeat=C.findSeat(o,liftedObjs);
+      const nearSeat=C.findSeat(o,sceneObjects);
       const aspect=o.bbox[3]/Math.max(1,o.bbox[2]);
       const seatedProxy=Boolean(nearSeat)||(aspect<1.55&&o.bbox[1]+o.bbox[3]<config.height-8);
       o=Reconstruction.proxySkeleton(o,liftCfg,seatedProxy);
@@ -758,7 +1055,7 @@ function refresh(force=false){
       return o;
     }
     o.posture=C.contextualPosture(o,{
-      objects:liftedObjs,
+      objects:sceneObjects,
       floorReliable,
       headY:o.points?.[0]?.world?.[1],
       humanHeight:config.humanHeight
@@ -767,16 +1064,13 @@ function refresh(force=false){
     return o;
   });
 
-  const persistedObjs=isLiveCam&&twinStore.roomLocked
-    ?twinStore.staticMap.getPersistedMissing(liftedObjs,now).map(o=>({...o,_pitchRectified:true}))
-    :[];
   items=Reconstruction.placeInRoom(
-    [...liftedPeople,...liftedObjs,...persistedObjs],
-    {...config,groundOffset,depthField:isLiveCam?null:depthField},
+    [...liftedPeople,...sceneObjects],
+    {...layoutCfg,depthField:isLiveCam?null:depthField},
     liftRoom
   );
   const dMode=$('depth-mode')?.value||'architectural';
-  const skipRawUnknown=Boolean(depthCloud?.roomShell&&(dMode==='architectural'||dMode==='hybrid'||(dMode==='surface'&&$('toggle-hd-texture')?.checked!==false&&$('toggle-sampled-color')?.checked!==false&&!$('semantic-color')?.checked)));
+  const skipRawUnknown=dMode==='observed'||Boolean(depthCloud?.roomShell&&(dMode==='architectural'||dMode==='hybrid'||(dMode==='surface'&&$('toggle-hd-texture')?.checked!==false&&$('toggle-sampled-color')?.checked!==false&&!$('semantic-color')?.checked)));
   if(depthCloud?.roomShell&&mode!=='demo'&&!skipRawUnknown){
     const unknownObjs=Reconstruction.extractUnknownDepthObjects(depthCloud,semanticResult,items,depthCloud.roomShell,{...config,groundOffset});
     if(unknownObjs.length)items=[...items,...unknownObjs];
@@ -800,11 +1094,10 @@ function refresh(force=false){
   }
   if(mode==='camera'){
     twinStore.mergeAppearance(items);
-    if(isLiveCam&&twinStore.roomLocked)twinStore.staticMap.ingest(items,now);
   }
 
   for(const o of items){
-    if(o.class!=='person')continue;
+    if(o.class!=='person'||observedMode()==='observed')continue;
     if(o.bodyShape&&mode==='camera'&&!frozen&&Date.now()-o.bodyShape.time>Math.max(12000,bodyLatency*4))o.bodyShape=null;
     const matched=!o.proxy&&bodyMask&&bodyMaskPoses.some(p=>{
       const b=C.expandedPersonBox(p.keypoints,p.landmarks33,null,config)||C.bboxFromPose(p.keypoints);
@@ -824,7 +1117,8 @@ function refresh(force=false){
   lastSceneGraph=C.buildSceneGraph(items,depthCloud?.roomShell||null);
 
   twinStore.updateFrame(items,lastSceneGraph,now,{
-    live:mode==='camera'&&!frozen,
+    live:isLiveCam&&Boolean(lastPoseSourceFrame!=null||lastObjectFrame),
+    observation:isLiveCam?poseObservation(now):null,
     poseMs:poseLatency,
     poseRate:poseRateNum
   });
@@ -834,11 +1128,11 @@ function refresh(force=false){
     selected:selection,
     wire:$('wire').checked,
     grid:$('grid').checked,
-    background:!depthCloud&&isLiveCam,
+    background:observedMode()!=='observed'&&!depthCloud&&isLiveCam,
     config:{...config,groundOffset},
     predicted:$('predicted').checked,
     models:$('models').checked,
-    depthMode:$('depth-mode').value,
+    depthMode:observedMode(),
     isolate:$('isolate').checked,
     labels:$('toggle-labels')?.checked!==false,
     sampledColors:useSampledColors,
@@ -858,10 +1152,23 @@ function refresh(force=false){
   renderTwinTelemetry(force);
 }
 
+function poseObservation(now){
+  const frame=pendingPoseFrame||lastDrawnPose;
+  const source=sampleSourceFrame(getLiveFeedSource(),now);
+  const inputAvailable=Boolean(source&&now-source.observedAtMs<=1500&&
+    !(cameraKind==='videofile'&&$('video').paused));
+  const occupancyAvailable=inputAvailable&&Boolean((frame&&now-frame.observedAtMs<=people.ttl)||
+    (lastFullObjectFrame&&now-lastFullObjectFrame.observedAtMs<=things.ttl));
+  return {source:cameraKind,inputAvailable,occupancyAvailable,sourceFrame:frame?.sourceFrame??null,mediaTimeS:frame?.mediaTimeS??null,
+    sampledAt:frame?new Date(performance.timeOrigin+frame.observedAtMs).toISOString():null,
+    ageMs:frame?Math.max(0,Math.round(now-frame.observedAtMs)):null};
+}
+
 function recordPoseDraw(frame){
   if(pendingPoseFrame!==frame||frame.session!==session||!liveStreamActive()||replayActive||liveDepth)return;
   e2eLatency=performance.now()-frame.capturedAt;
-  lastDrawnPose={sourceFrame:frame.sourceFrame,capturedAtMs:frame.capturedAt,latencyMs:e2eLatency};
+  lastDrawnPose={sourceFrame:frame.sourceFrame,observedAtMs:frame.observedAtMs,mediaTimeS:frame.mediaTimeS,
+    capturedAtMs:frame.capturedAt,latencyMs:e2eLatency,volumeRegistration:frame.volumeRegistration};
   pendingPoseFrame=null;
   twinStore.profiler.pushLatency({e2eMs:e2eLatency});
   twinStore.profiler.recordFramePeople(items.filter(o=>o.class==='person'));
@@ -873,8 +1180,13 @@ function renderTwinTelemetry(force=false){
   lastTelemetryUiAt=now;
 
   const badge=$('twin-state-badge');
+  const obs=replayActive?twinStore.history[replayIndex]?.observation:
+    mode==='camera'&&!frozen&&!liveDepth?poseObservation(now):null;
+  $('metric-age').textContent=obs?.ageMs!=null?`${obs.ageMs} ms${obs.mediaTimeS==null?'':` · video ${obs.mediaTimeS.toFixed(1)} s`}`:'—';
   if(badge){
     badge.textContent=replayActive?'ĐANG TUA LẠI':mode==='camera'&&!frozen?(twinStore.roomLocked?'ĐANG BÁM NGƯỜI':'ĐANG HIỆU CHUẨN PHÒNG'):mode==='image'?'ẢNH TĨNH 3D':'SẴN SÀNG';
+    if(!replayActive&&obs?.inputAvailable===false)badge.textContent='CHỜ KHUNG NGUỒN MỚI';
+    else if(!replayActive&&obs?.occupancyAvailable===false)badge.textContent='CHỜ KẾT QUẢ NHẬN DIỆN';
   }
   const sum=twinStore.profiler.summary();
   const e2eEl=$('metric-e2e'),jitEl=$('metric-jitter'),roomEl=$('metric-room-lock');
@@ -885,10 +1197,17 @@ function renderTwinTelemetry(force=false){
     jitEl.textContent=sum.e2e.n?`${sum.idSwitches} lần nghi đổi ID`:'—';
   }
   if(roomEl){
+    roomEl.removeAttribute('title');
     if(bgRoomBusy)roomEl.textContent='Đang quét ngầm…';
     else if(twinStore.roomLocked){
       const driftPct=Math.round((twinStore.drift.lastScore||0)*100);
-      roomEl.textContent=`Đã khóa · Lệch nền ${driftPct}%`;
+      const room=twinStore.roomAttributes;
+      const labels={floor:'sàn',ceiling:'trần',backWall:'tường sau',leftWall:'tường trái',rightWall:'tường phải'};
+      const planes=Object.keys(labels).filter(k=>room?.confirmed?.[k]);
+      const captured=Date.parse(room?.observedAt);
+      const age=Number.isFinite(captured)?` · ảnh nền ${Math.max(0,(Date.now()-captured)/1000).toFixed(1)} s trước`:'';
+      roomEl.textContent=`Đã khóa · khớp ${planes.length}/5 mặt${age}`;
+      roomEl.title=`Mặt khớp với dữ liệu: ${planes.map(k=>labels[k]).join(', ')||'chưa có'}. Độ lệch nền ${driftPct}%. ${room?.inpaintedCells||0} ô được nội suy.`;
     }else if(depthCloud?.roomShell){
       roomEl.textContent='Khung phòng tĩnh';
     }else{
@@ -994,7 +1313,8 @@ function drawFloorplan(){
   ctx.setTransform(dpr,0,0,dpr,0,0);
   ctx.clearRect(0,0,W,H);
 
-  const b=depthCloud?.roomShell?.bounds||{leftX:-2.4,rightX:2.4,frontZ:-.15,backZ:-4.0,width:4.8,depth:3.85};
+  const solid=observedMode()==='volume'?currentVolumeRoom():null;
+  const b=solid?.bounds||depthCloud?.roomShell?.bounds||{leftX:-2.4,rightX:2.4,frontZ:-.15,backZ:-4.0};
   let minX=b.leftX,maxX=b.rightX,minZ=b.backZ,maxZ=Math.max(0.25,b.frontZ);
   for(const o of items){
     minX=Math.min(minX,o.x-o.w/2-.2);maxX=Math.max(maxX,o.x+o.w/2+.2);
@@ -1006,7 +1326,7 @@ function drawFloorplan(){
   const toXY=(x,z)=>[ox+x*scale,oz+z*scale];
 
   const szEl=$('floorplan-size');
-  if(szEl)szEl.textContent=`${b.width.toFixed(1)}×${b.depth.toFixed(1)} đv`;
+  if(szEl)szEl.textContent=`${(b.rightX-b.leftX).toFixed(1)}×${(b.frontZ-b.backZ).toFixed(1)} đv`;
 
   const [rx0,rz0]=toXY(b.leftX,b.backZ),[rx1,rz1]=toXY(b.rightX,b.frontZ);
   ctx.fillStyle='#131d26';
@@ -1021,10 +1341,11 @@ function drawFloorplan(){
   ctx.strokeStyle=twinStore.roomLocked?'#88c768':'#5d8c9e';ctx.lineWidth=1.6;
   ctx.strokeRect(rx0,rz0,rx1-rx0,rz1-rz0);
 
-  const [cx0,cz0]=toXY(0,0);
-  const halfFov=(+$('fov').value||60)*Math.PI/360,rayLen=Math.min(1.1,b.depth*.32);
-  const [flx,flz]=toXY(-Math.sin(halfFov)*rayLen,-Math.cos(halfFov)*rayLen);
-  const [frx,frz]=toXY(Math.sin(halfFov)*rayLen,-Math.cos(halfFov)*rayLen);
+  const cam=solid?.camera,origin=cam?.position||[0,0,0],dir=cam?Math.atan2(cam.target[0]-origin[0],cam.target[2]-origin[2]):Math.PI;
+  const [cx0,cz0]=toXY(origin[0],origin[2]);
+  const halfFov=(cam?.horizontalFov||+$('fov').value||60)*Math.PI/360,rayLen=Math.min(1.1,(b.frontZ-b.backZ)*.32);
+  const tip=a=>toXY(origin[0]+Math.sin(a)*rayLen,origin[2]+Math.cos(a)*rayLen);
+  const [flx,flz]=tip(dir-halfFov),[frx,frz]=tip(dir+halfFov);
   ctx.fillStyle='rgba(201,247,122,0.08)';
   ctx.beginPath();ctx.moveTo(cx0,cz0);ctx.lineTo(flx,flz);ctx.lineTo(frx,frz);ctx.closePath();ctx.fill();
   ctx.fillStyle='#c9f77a';ctx.beginPath();ctx.arc(cx0,cz0,3.2,0,Math.PI*2);ctx.fill();
@@ -1032,7 +1353,7 @@ function drawFloorplan(){
 
   floorplanHits=[];
   for(const o of items){
-    if(o.class==='person')continue;
+    if(o.class==='person'||solid&&o.boundary)continue;
     const [px,pz]=toXY(o.x,o.z);
     const pw=Math.max(8,o.w*scale),pd=Math.max(8,o.d*scale);
     ctx.fillStyle=o.inferredSeat?'rgba(110,168,186,0.22)':o.unknownObject?'rgba(242,183,107,0.22)':o.semanticSource?'rgba(142,197,182,0.28)':'rgba(183,161,245,0.28)';
@@ -1062,12 +1383,12 @@ function drawFloorplan(){
     if(o.class!=='person')continue;
     const [px,pz]=toXY(o.x,o.z);
     const isFloor=o.posture?.style?.seat==='floor';
-    const isSit=o.posture?.support==='sitting';
-    const isStand=o.posture?.support==='standing';
+    const isSit=o.support==='seated'||o.posture?.support==='sitting';
+    const isStand=o.support==='standing'||o.posture?.support==='standing';
     const col=o.predicting?'#ffe27a':isFloor?'#c9f77a':isSit?'#74d9dd':isStand?'#f2b76b':'#9bb0be';
     const rad=o.id===selection?8.5:6.8;
 
-    const yawRad=((o.viewpoint?.bodyYaw)||0)*Math.PI/180;
+    const yawRad=o.volumeEntity?o.yaw||0:((o.viewpoint?.bodyYaw)||0)*Math.PI/180;
     const dirX=Math.sin(yawRad),dirZ=Math.cos(yawRad);
     const ax=px+dirX*16,az=pz+dirZ*16;
     ctx.strokeStyle=col;ctx.lineWidth=1.8;
@@ -1100,15 +1421,18 @@ function drawOverlay(){
   if($('mask-overlay').checked&&bodyMask&&maskCurrent&&!$('body-map').hidden){
     ctx.globalAlpha=.38;ctx.drawImage($('body-map'),ox,oy,sourceW*s,sourceH*s);ctx.globalAlpha=1;
   }
-  for(const o of items){
+  const overlayItems=observedMode()==='volume'?[...items,...volumePeople.unplaced]:items;
+  for(const o of overlayItems){
     ctx.globalAlpha=o.stale?.4:o.predicting?.75:1;
     ctx.strokeStyle=o.predicting?'#ffe27a':o.class==='person'?'#78e5e9':o.semanticSource?'#8ec5b6':'#c5acf9';
     ctx.fillStyle=ctx.strokeStyle;ctx.lineWidth=1.6;
-    const [x,y,w,h]=o.surface?.visibleBox||o.bbox;
+    const box=o.surface?.visibleBox||o.bbox;
+    if(!box||o.volumeEntity&&o.class!=='person')continue;
+    const [x,y,w,h]=box;
     if($('boxes').checked){
       ctx.strokeRect(ox+x*s,oy+y*s,w*s,h*s);
       const vpInfo=o.viewpoint?` · ${o.viewpoint.facing} · ${o.viewpoint.headLabel}`:'';
-      const stateLbl=o.predicting?'dự đoán':o.stale?'tạm mất':(o.posture?.label||Math.round((o.score||0)*100)+'%');
+      const stateLbl=o.reason&&!o.volumeEntity?'Chưa định vị':o.predicting?'dự đoán':o.stale?'tạm mất':(o.posture?.label||Math.round((o.score||0)*100)+'%');
       const tag=`${o.id} ${o.name} · ${stateLbl}${vpInfo}`;
       ctx.font='600 11px sans-serif';
       const tw=Math.min(r.width-8,ctx.measureText(tag).width+10);
@@ -1221,16 +1545,31 @@ function inferPose(bitmap,token,stillOverride=null){
       if(posePending?.id===id){poseWorker?.terminate();poseWorker=null;poseReady=false;poseLoading=null;posePending=null;reject(new Error('AI Người quá thời gian. Chuyển chế độ Nhanh hoặc thử lại.'));}
     },45000);
     posePending={id,resolve,reject,timer};
-    const personBoxes=things.tracks.filter(t=>t.class==='person'&&(t.score>.25||t.fromBodyPix)).map(t=>t.bbox);
     const still=stillOverride!==null?stillOverride:(mode!=='camera'||frozen);
+    const personBoxes=things.tracks.filter(t=>t.class==='person'&&(t.score>.25||t.fromBodyPix)&&
+      (still||(!t.missed&&capturedAt-t.seen<650))).map(t=>t.bbox);
     const objWorkerAlive=Boolean(objectReady&&objWorker&&!$('human-only').checked);
     poseWorker.postMessage({type:'infer',requestId:id,session:token,kind:'pose',bitmap,personBoxes,objWorkerAlive,timestamp:capturedAt,still},[bitmap]);
   });
 }
 
-function inferObject(bitmap,region,token,stillOverride=null){
-  if($('use-server-ai')?.checked&&serverAvailable&&!region){
-    return inferServerObject(bitmap,token);
+async function inferObject(bitmap,region,token,stillOverride=null){
+  if($('use-server-ai')?.checked&&serverAvailable&&(!region||observedMode()==='volume')){
+    if(!region)return inferServerObject(bitmap,token);
+    const w=bitmap.width,h=bitmap.height,x=Math.floor(region.x*w),y=Math.floor(region.y*h);
+    const cw=Math.min(w-x,Math.ceil(region.w*w)),ch=Math.min(h-y,Math.ceil(region.h*h));
+    let crop;
+    try{crop=await createImageBitmap(bitmap,x,y,cw,ch);}finally{bitmap.close();}
+    const message=await inferServerObject(crop,token);
+    const result=[];
+    for(const d of message.result){
+      const [l,t,bw,bh]=d.bbox;
+      // A part cut by the tile boundary cannot establish a second instance.
+      if(x>0&&l<=2||y>0&&t<=2||x+cw<w&&l+bw>=cw-2||y+ch<h&&t+bh>=ch-2)continue;
+      result.push({...d,track_id:null,tile:true,bbox:[x+l,y+t,bw,bh],
+        polygon:d.polygon?.map(([u,v])=>[u+x,v+y])});
+    }
+    return {...message,imageCanvas:null,region,result};
   }
   return new Promise((resolve,reject)=>{
     if(!objectReady||!objWorker){bitmap.close();resolve({type:'result',session:token,kind:'object',result:[],region,latency:0});return;}
@@ -1279,7 +1618,7 @@ async function discoverGpuServer(){
     const pill=$('server-badge'),wrap=$('server-toggle-wrap');
     if(pill){
       pill.classList.add('gpu');
-      pill.textContent=`● GPU Server: ${data.device} (${data.model})`;
+      pill.textContent=`● YOLO · ${data.device} (${data.model})`;
     }
     if(wrap)wrap.hidden=false;
   }catch{}
@@ -1291,14 +1630,16 @@ function closeServerSocket(){
 }
 
 async function ensureServerSocket(token){
-  if(serverSocket?.readyState===WebSocket.OPEN)return;
+  // The volumetric scene tracks the full detector observations locally. The
+  // server's confirmed tracks can omit entrants, especially after a video seek.
+  const endpoint=observedMode()==='volume'||!serverInfo?.twin_protocol?'api/live':'api/twin/live';
+  if(serverSocket?.readyState===WebSocket.OPEN&&new URL(serverSocket.url).pathname.endsWith('/'+endpoint))return;
   closeServerSocket();
   const res=await fetch(serverEndpointUrl('api/session'),{method:'POST',headers:{'X-Spatial-Lab':'1'}});
   if(!res.ok)throw new Error('Không mở được phiên GPU Server');
   const {token:wsToken}=await res.json();
   if(token!==session)return;
   await new Promise((resolve,reject)=>{
-    const endpoint=serverInfo?.twin_protocol?'api/twin/live':'api/live';
     const url=new URL(serverEndpointUrl(endpoint),location.href);
     url.protocol=url.protocol==='https:'?'wss:':'ws:';
     url.searchParams.set('token',wsToken);
@@ -1338,10 +1679,12 @@ async function inferServerObject(bitmap,token){
       serverPending={resolve,reject,timer};
       serverSocket.send(blob);
     });
+    if(m.device&&$('server-badge'))$('server-badge').textContent=`● YOLO · ${m.device} (${m.model})`;
     return {
       type:'result',
       session:token,
       kind:'object',
+      imageCanvas:c,
       result:(m.detections||[]).map(d=>({...d,tile:false})),
       poseHints:m.poses||null,
       latency:m.inference_ms||m.server_ms||0
@@ -1420,7 +1763,7 @@ function accept(m,still=false){
     for(const p of ps)if(idCounts.get(p.track_id)>1)delete p.track_id;
     const psDedup=C.dedupePeople(ps);
     people.ttl=Math.min(2600,Math.max(1200,poseLatency*3.5+450));
-    people.update(psDedup,m.frame?.capturedAt??now,{
+    people.update(psDedup,m.frame?.observedAtMs??now,{
       still,
       smooth:+$('smoothing').value/100,
       watchdogMs:still?0:620
@@ -1449,7 +1792,9 @@ function accept(m,still=false){
   const c3d=people.tracks.filter(p=>p.has3D).length;
   const srvTag=$('use-server-ai')?.checked&&serverAvailable?' + YOLO26 local':'';
   $('engine').textContent=workerBackend.toUpperCase()+srvTag+' · '+(c3d?`GHUM 33 khớp 3D (${c3d} người)`:people.tracks.length?'MoveNet 17 khớp 2D':'Đang quét người');
-  refresh(still);
+  // Pose drives the live scene. Auxiliary results are included with the next pose
+  // or the heartbeat if pose inference stalls.
+  if(still||m.kind==='pose'||observedMode()==='volume'&&!m.region||now-lastSceneUpdateAt>180)refresh(still);
 }
 
 // ---------- Dual-Loop Real-Time Digital Twin Camera Engine ----------
@@ -1463,21 +1808,26 @@ async function cameraPoseLoop(token){
   if(liveDepth||liveSceneBusy){setTimeout(()=>cameraPoseLoop(token),100);return;}
   if(document.hidden||uiTab!=='studio'){setTimeout(()=>cameraPoseLoop(token),220);return;}
   const src=getLiveFeedSource();
-  if(!src){setTimeout(()=>cameraPoseLoop(token),45);return;}
+  if(!src||src.seeking){setTimeout(()=>cameraPoseLoop(token),45);return;}
+  if(waitingForRoom()&&observedMode()!=='volume'&&(bgRoomBusy||!pendingRoomScan)){setTimeout(()=>cameraPoseLoop(token),90);return;}
   if(posePending){setTimeout(()=>cameraPoseLoop(token),8);return;}
   const now=performance.now(),p=PROFILES[$('quality').value];
   const waitMs=Math.max(0,p.poseGap-(now-lastPoseAt));
   if(waitMs>4){setTimeout(()=>cameraPoseLoop(token),waitMs);return;}
   lastPoseAt=performance.now();
   try{
-    const sourceFrame=cameraKind==='phone'?phoneSeq:(src.getVideoPlaybackQuality?.().totalVideoFrames||src.currentTime);
+    const stamp=sampleSourceFrame(src);
+    const sourceFrame=stamp?.sourceFrame;
     if(!pendingRoomScan&&sourceFrame!=null&&sourceFrame===lastPoseSourceFrame){
       setTimeout(()=>cameraPoseLoop(token),16);return;
     }
-    const frame={session:token,sourceFrame,capturedAt:performance.now()};
+    const frame={...stamp,session:token,sourceFrame,capturedAt:performance.now()};
     frame.onDrawn=()=>recordPoseDraw(frame);
     const bitmap=await capture(src);
     if(token!==session||frozen){bitmap.close();return;}
+    if(depthCloud?.volumeRegistered&&observedMode()==='volume'&&
+      ($('human-only').checked||!objectReady&&!serverAvailable))
+      frame.volumeRegistration=cameraRegistration(bitmap,snapshot);
     const reason=pendingRoomScan;
     let roomFrame=null;
     if(reason&&!bgRoomBusy){
@@ -1485,11 +1835,16 @@ async function cameraPoseLoop(token){
       roomFrame.width=bitmap.width;roomFrame.height=bitmap.height;
       roomFrame.getContext('2d').drawImage(bitmap,0,0);
     }
+    if(roomFrame&&waitingForRoom()){
+      pendingRoomScan=null;bitmap.close();
+      buildBackgroundRoom(roomFrame,[],token,reason,frame);
+      setTimeout(()=>cameraPoseLoop(token),90);return;
+    }
     const m=await inferPose(bitmap,token,false);
     if(token!==session||!liveStreamActive()||liveDepth)return;
     lastPoseSourceFrame=sourceFrame;
     m.frame=frame;
-    accept(m,false);
+    if(!waitingForRoom()||observedMode()==='volume')accept(m,false);
     if(roomFrame&&pendingRoomScan===reason&&!bgRoomBusy){
       pendingRoomScan=null;
       buildBackgroundRoom(roomFrame,m.result,token,reason,frame);
@@ -1509,38 +1864,63 @@ async function cameraPoseLoop(token){
 // Loop 2: Parallel Non-Blocking Object & BodyPix Silhouette Loop
 async function cameraAuxLoop(token){
   if(token!==session||!liveStreamActive())return;
-  if(liveDepth||liveSceneBusy||document.hidden||uiTab!=='studio'){setTimeout(()=>cameraAuxLoop(token),280);return;}
+  const pendingRoom=waitingForRoom();
+  if((pendingRoom&&observedMode()!=='volume')||liveDepth||liveSceneBusy||document.hidden||uiTab!=='studio'){setTimeout(()=>cameraAuxLoop(token),180);return;}
   const src=getLiveFeedSource();
-  if(!src){setTimeout(()=>cameraAuxLoop(token),120);return;}
+  if(!src||src.seeking){setTimeout(()=>cameraAuxLoop(token),120);return;}
   const now=performance.now(),p=PROFILES[$('quality').value];
 
   const isCloseUpLive=people.tracks.some(t=>t.viewpoint&&/Cận cảnh/.test(t.viewpoint.framing));
+  const frame=sampleSourceFrame(src,now);
   const bodyGap=Math.max(isCloseUpLive?2400:5200,bodyLatency*3);
-  if(!bodyTask&&!bgRoomBusy&&darkFrameStreak===0&&$('body-shape').checked&&people.tracks.length&&now-camStartedAt>3200&&now-lastBodyAt>bodyGap){
+  if(frame!==lastBodyFrame&&!bodyTask&&!bgRoomBusy&&darkFrameStreak===0&&$('body-shape').checked&&people.tracks.length&&now-camStartedAt>3200&&now-lastBodyAt>bodyGap){
     lastBodyAt=now;
     try{
       const bFrame=await capture(src);
+      if(token!==session||frozen){bFrame.close();return;}
+      lastBodyFrame=frame;
       const posesSnap=people.tracks.map(t=>({keypoints:t.keypoints,landmarks33:t.landmarks33}));
-      launchBody(bFrame,posesSnap,token,false).catch(()=>{});
+      const room=depthCloud;
+      const sourceImage=room?.observed&&(!$('use-server-ai').checked||!serverAvailable||$('human-only').checked)?imageCanvas(bFrame):null;
+      launchBody(bFrame,posesSnap,token,false).then(mask=>{
+        if(mask&&token===session&&room===depthCloud&&sourceImage&&!frozen)
+          showObservedPeople(sourceImage,personMask(sourceImage.width,sourceImage.height,{body:mask}),frame);
+      }).catch(()=>{});
     }catch{}
   }
 
-  if(darkFrameStreak<3&&!$('human-only').checked&&(objectReady||($('use-server-ai')?.checked&&serverAvailable))&&!objPending){
+  if((frame!==lastObjectFrame||frame!==lastFullObjectFrame)&&darkFrameStreak<3&&!$('human-only').checked&&
+    (objectReady||($('use-server-ai')?.checked&&serverAvailable))&&!objPending&&!serverPending&&!roomDetectorOwner&&!liveObjectFlight){
     let runObj=false,region=null;
-    if(now-lastObjAt>p.objGap){
+    if(frame!==lastFullObjectFrame&&now-lastObjAt>p.objGap){
       runObj=true;lastObjAt=now;
-    }else if($('scan').checked&&now-lastTileAt>1400){
+    }else if(!pendingRoom&&frame!==lastObjectFrame&&$('scan').checked&&now-lastTileAt>1400){
       runObj=true;region=tileRegions[tileIndex++%4];lastTileAt=now;
     }
     if(runObj){
       try{
-        const capturedAt=performance.now();
+        const capturedAt=frame.observedAtMs,room=depthCloud;
         const bmp=await capture(src);
         if(token!==session||frozen){bmp.close();return;}
-        const om=await inferObject(bmp,region,token,false);
+        if(roomDetectorOwner||liveObjectFlight){bmp.close();setTimeout(()=>cameraAuxLoop(token),90);return;}
+        const clientImage=!region&&room?.volumeRoom&&observedMode()==='volume'&&
+          !($('use-server-ai').checked&&serverAvailable)?imageCanvas(bmp):null;
+        const flight=inferObject(bmp,region,token,false);
+        liveObjectFlight=flight;
+        let om;
+        try{om=await flight;}finally{if(liveObjectFlight===flight)liveObjectFlight=null;}
+        if(clientImage)om.imageCanvas=clientImage;
         if(token!==session||!liveStreamActive()||liveDepth)return;
+        lastObjectFrame=room===depthCloud?frame:null;
+        if(!region)lastFullObjectFrame=lastObjectFrame;
         om.capturedAt=capturedAt;
-        accept(om,false);
+        if(!region)collectVolumeExposure(om,frame,room);
+        if(observedMode()==='observed'&&!region&&om.imageCanvas&&room===depthCloud&&room?.observed&&performance.now()-capturedAt<things.ttl){
+          const c=om.imageCanvas;
+          if(!om.result.some(d=>d.class==='person'&&!d.polygon?.length))
+            showObservedPeople(c,personMask(c.width,c.height,{detections:om.result}),frame);
+        }
+        if(room===depthCloud)accept(om,false);
       }catch{}
     }
   }
@@ -1550,11 +1930,49 @@ async function cameraAuxLoop(token){
 // Loop 3: Zero-Freeze Background Environment Twin Calibration!
 function calibrateRoomInBackground(token,reason='initial'){
   if(token!==session||!liveStreamActive()||bgRoomBusy||analyzing||liveDepth)return;
+  if(['scene-cut','camera-pan','camera-drift'].includes(reason)){
+    twinStore.roomLocked=false;foregroundStamp=null;observedRoomKind=null;
+    snapshot=null;depthCloud=depthField=depthRaw=null;clearSemantic();renderer?.setDepthScene(null);
+    volumeExposure=null;volumeMeasurements=null;volumeTracker.clear();lastObjectFrame=lastFullObjectFrame=null;
+    people.clear();things.clear();twinStore.staticMap.clear();twinStore.drift.reset();
+  }
+  const src=getLiveFeedSource();
+  if(!twinStore.roomLocked&&src&&!src.seeking){
+    const [width,height]=liveFeedDimensions(src);
+    const scale=Math.min(1,PROFILES[$('quality').value].width/width);
+    if(width&&height){
+      const frame={...sampleSourceFrame(src),capturedAt:performance.now()};
+      const exposure=imageCanvas(src,Math.max(1,Math.round(width*scale)),Math.max(1,Math.round(height*scale)));
+      pendingRoomScan=null;
+      buildBackgroundRoom(exposure,[],token,reason,frame);return;
+    }
+  }
   pendingRoomScan=reason;
+}
+
+async function collectRoomFrames(reference,stamp,isCurrent){
+  const frames=[{canvas:reference,frame:stamp,registration:null}];
+  const seen=new Set([stamp.sourceFrame]);
+  const src=getLiveFeedSource();
+  for(let i=0;i<4&&frames.length<3;i++){
+    if(!isCurrent()||!src||src.paused||src.seeking)break;
+    await new Promise(r=>setTimeout(r,230));
+    if(!isCurrent()||src!==getLiveFeedSource()||src.seeking)break;
+    const current=sampleSourceFrame(src);
+    if(current?.sourceFrame==null||seen.has(current.sourceFrame))continue;
+    seen.add(current.sourceFrame);
+    const [w,h]=liveFeedDimensions(src);
+    if(!w||!h||Math.abs(w/h-reference.width/reference.height)>.02)break;
+    const canvas=imageCanvas(src,reference.width,reference.height);
+    const registration=cameraRegistration(canvas,reference);
+    if(registration)frames.push({canvas,frame:current,registration});
+  }
+  return frames;
 }
 
 async function buildBackgroundRoom(bgCanvas,poses,token,reason,frame){
   const generation=liveGeneration;
+  const isCurrent=()=>token===session&&generation===liveGeneration&&liveStreamActive()&&!liveDepth;
   const scanTime=new Date(performance.timeOrigin+frame.capturedAt).toISOString();
   bgRoomBusy=true;
   activeSource();
@@ -1571,13 +1989,75 @@ async function buildBackgroundRoom(bgCanvas,poses,token,reason,frame){
       return;
     }
     const roomPeople=poses.map(p=>({...p,class:'person',bbox:C.bboxFromPose(p.keypoints)})).filter(p=>p.bbox);
-    const depthRes=await createImageBitmap(bgCanvas).then(b=>depthRequest(b,token,true));
-    if(token!==session||generation!==liveGeneration||!liveStreamActive()||liveDepth)return;
-    await new Promise(r=>setTimeout(r,75));
+    const view={detector:new TWIN.CameraDriftDetector(),aspect:bgCanvas.width/bgCanvas.height,moved:false};
+    view.detector.lockReference(bgImgData.data,bgCanvas.width,bgCanvas.height,roomPeople.map(p=>p.bbox));
+    roomScanView=view;
+    $('depth-info').textContent='Đang lấy các khung cùng góc để xác nhận bàn ghế và ước lượng chiều sâu.';
+    const [depthRes,scanFrames]=await Promise.all([
+      createImageBitmap(bgCanvas).then(b=>depthRequest(b,token,true)),collectRoomFrames(bgCanvas,frame,isCurrent)
+    ]);
     if(token!==session||generation!==liveGeneration||!liveStreamActive()||liveDepth)return;
     const semRes=$('auto-semantic').checked?await requestSemantic(bgCanvas,token).catch(()=>null):null;
     if(token!==session||generation!==liveGeneration||!liveStreamActive()||liveDepth)return;
-    bgCanvas.roomEvidence={people:roomPeople,mask:bodyMask||null,sourceFrame:frame.sourceFrame};
+    sampleLiveVideoFrame(performance.now());
+    if(view.moved){
+      $('depth-info').textContent='Góc máy đã đổi trong lúc quét. Giữ camera cố định để khóa phòng.';
+      twinStore.pushEvent('room','Bỏ lượt quét nền vì góc máy đã thay đổi trong lúc dựng phòng.');
+      if($('auto-twin-room').checked){
+        clearTimeout(bgRoomTimer);
+        bgRoomTimer=setTimeout(()=>calibrateRoomInBackground(token,'retry-camera-motion'),1800);
+      }
+      return;
+    }
+    // Use the client detector as well when a camera has no local AI server.
+    // Each bitmap is captured once. Results never come from the current live frame.
+    if(!$('human-only').checked){
+      await ensureObjWorker();
+      if(!isCurrent())return;
+      const owner={};
+      roomDetectorOwner=owner;
+      try{
+        // Depth and segmentation can take seconds. Reserve the detector only
+        // for this short acquisition, after any live full-frame request finishes.
+        if(liveObjectFlight)await liveObjectFlight.catch(()=>{});
+        for(const s of scanFrames){
+          if(!isCurrent())return;
+          if(!objectReady||objPending||serverPending)break;
+          try{s.detections=(await inferObject(await createImageBitmap(s.canvas),null,token,true)).result;}catch{break;}
+        }
+      }finally{if(roomDetectorOwner===owner)roomDetectorOwner=null;}
+    }
+    const fused=fuseRoomDetections(scanFrames,bgCanvas.width,bgCanvas.height);
+    const detections=fused.detectorFrames?[...fused.objects,...fused.people]:null;
+    for(const d of fused.people)if(!roomPeople.some(p=>C.samePerson(p,d)))roomPeople.push(d);
+    if(!semRes&&!detections&&!roomPeople.length&&!posePending){
+      await ensurePoseWorker();
+      if(token!==session||generation!==liveGeneration||!liveStreamActive()||liveDepth)return;
+      const fallback=await inferPose(await createImageBitmap(bgCanvas),token,true);
+      for(const p of fallback.result){
+        const bbox=C.bboxFromPose(p.keypoints);if(bbox)roomPeople.push({...p,class:'person',bbox});
+      }
+    }
+    if(token!==session||generation!==liveGeneration||!liveStreamActive()||liveDepth)return;
+    sampleLiveVideoFrame(performance.now());
+    if(view.moved||foregroundFillsRoom(roomPeople,fused.objects,bgCanvas.width,bgCanvas.height,semRes)||
+      !semRes&&!fused.detectorFrames&&!roomPeople.length){
+      $('depth-info').textContent=view.moved?'Đang chờ góc máy ổn định để dựng phòng.':
+        'Chưa đủ mốc để dựng phòng. Đưa mặt sàn hoặc bàn ghế vào khung; các vùng người vẫn được theo dõi.';
+      if($('auto-twin-room').checked){
+        clearTimeout(bgRoomTimer);
+        bgRoomTimer=setTimeout(()=>calibrateRoomInBackground(token,'retry-room-view'),2200);
+      }
+      return;
+    }
+    const boxes=(detections||[]).filter(d=>d.class==='person'&&!d.polygon?.length).map(d=>d.bbox);
+    if(!semRes&&!detections)boxes.push(...roomPeople.map(p=>p.bbox));
+    const roomMask=personMask(bgCanvas.width,bgCanvas.height,{semantic:semRes,detections,boxes});
+    const scan={alignedFrames:scanFrames.length,detectorFrames:fused.detectorFrames,
+      confirmedObjects:fused.objects.filter(d=>d.scanHits>1).length,
+      objectEvidence:fused.objects.map(d=>({class:d.class,bbox:d.bbox,hits:d.scanHits}))};
+    bgCanvas.roomEvidence={people:roomPeople,detections,scan,mask:null,cutout:roomMask,segmented:Boolean(semRes||detections?.some(d=>d.class==='person'&&d.polygon?.length)),frame,sourceFrame:frame.sourceFrame};
+    observedRoomKind='single';foregroundStamp=null;
     snapshot=bgCanvas;
     snapshot._imageData=bgImgData;
     snapshotTime=scanTime;
@@ -1589,19 +2069,22 @@ async function buildBackgroundRoom(bgCanvas,poses,token,reason,frame){
     rebuildDepth();
     showDepthMap();
     if(depthCloud?.roomShell){
-      twinStore.lockRoom(depthCloud.roomShell,depthCloud.occludedMesh,{source:reason});
+      twinStore.lockRoom(depthCloud.roomShell,depthCloud.occludedMesh,{source:reason,
+        observedAt:scanTime,sourceFrame:frame.sourceFrame,mediaTimeS:frame.mediaTimeS});
       const im=snapshot._imageData;
       twinStore.drift.lockReference(im.data,im.width,im.height,roomPeople.map(p=>p.bbox));
     }
     $('export-ply').disabled=false;$('semantic-run').disabled=false;
-    $('depth-info').textContent=`Phòng 3D khóa ngầm (${depthRes.width}×${depthRes.height} · ${(depthRes.inferenceMs/1000).toFixed(1)}s).`;
+    $('depth-info').textContent=`Phòng đã dựng từ ${scan.alignedFrames} khung cùng góc. ${scan.confirmedObjects} vật lặp lại qua nhiều khung · độ sâu tương đối.`;
     status(`● Bản sao số 3D hoạt động · Phòng 3D đã khóa · Đang bám người`);
   }catch(err){
     if(token===session&&mode==='camera'){
-      $('depth-info').textContent='Quét phòng ngầm tạm hoãn: '+err.message;
+      $('depth-info').textContent='Quét phòng tạm hoãn: '+err.message;
+      if(waitingForRoom()){clearTimeout(bgRoomTimer);bgRoomTimer=setTimeout(()=>calibrateRoomInBackground(token,'retry-room'),5000);}
     }
   }finally{
     if(token===session){
+      roomScanView=null;
       bgRoomBusy=false;
       activeSource();
       refresh(true);
@@ -1647,18 +2130,22 @@ async function startCameraWithStream(mediaStream,token,label='camera'){
   stream=mediaStream;$('video').srcObject=mediaStream;await $('video').play();
   if(token!==session)return;
   await capture($('video')).then(b=>b.close());
-  await refreshCameraDevices(mediaStream);
+  if(token!==session)return;
   $('camera').textContent='■ Dừng camera';
+  $('camera').disabled=false;$('upload').disabled=false;sourceBusy=false;activeSource();
+  refreshCameraDevices(mediaStream).catch(()=>{});
   twinStore.pushEvent('room',`Khởi động phiên Camera Bản sao số (${label})`);
-  await ensureWorkers();
+  if($('auto-twin-room').checked)calibrateRoomInBackground(token,'auto-start');
+  cameraAuxLoop(token);
+  const [poseInit]=await Promise.allSettled([ensurePoseWorker(),ensureObjWorker()]);
   if(token!==session)return;
   $('camera').disabled=false;$('upload').disabled=false;sourceBusy=false;activeSource();
-  status('● Bản sao số trực tiếp đã sẵn sàng');
-  cameraPoseLoop(token);
-  cameraAuxLoop(token);
-  if($('auto-twin-room')?.checked){
-    clearTimeout(bgRoomTimer);
-    bgRoomTimer=setTimeout(()=>{if(token===session&&mode==='camera'&&!frozen)calibrateRoomInBackground(token,'auto-start');},450);
+  if(poseInit.status==='fulfilled'&&poseReady){
+    status(twinStore.roomLocked?'● Camera đã sẵn sàng · phòng đã khóa':'◌ Camera đang quét phòng');
+    cameraPoseLoop(token);
+  }else{
+    status(objectReady?'● Camera đang chạy nhận diện vùng người và vật · chưa có khớp cơ thể':
+      '● Camera đang phát · chưa tải được mô hình nhận diện');
   }
 }
 
@@ -1929,6 +2416,10 @@ if($('sim-camera'))$('sim-camera').onclick=async()=>{
 if($('recalibrate-room'))$('recalibrate-room').onclick=()=>{
   if(mode==='camera'&&!frozen&&!bgRoomBusy)calibrateRoomInBackground(session,'manual-refresh');
 };
+$('auto-twin-room').onchange=()=>{
+  if(waitingForRoom())calibrateRoomInBackground(session,'auto-enabled');
+  refresh(true);
+};
 
 if($('replay-toggle'))$('replay-toggle').onclick=()=>{
   if(!twinStore.history.length)return;
@@ -1998,9 +2489,12 @@ async function analyzeImageUrl(url,label,opts={}){
         }
       }
       if(token!==session)return;
-      accept(await inferPose(await capture(snapshot),token,true),true);
+      const pose=await inferPose(await capture(snapshot),token,true);
+      if(token!==session)return;
+      accept(pose,true);
       if($('body-shape').checked&&token===session){
-        await analyzeBody(snapshot,token);
+        await analyzeBody(snapshot,pose.result,token);
+        if(token!==session)return;
         await rescueMissedPeopleFromBody(snapshot,token);
       }
       if(token===session){
@@ -2022,16 +2516,13 @@ async function analyzeImageUrl(url,label,opts={}){
 async function loadSampleCase(s){
   if(analyzing||sourceBusy){toast('Đang xử lý khung hình hiện tại, vui lòng đợi xong hoặc bấm Hủy.');return;}
   activeSampleId=s.id;updateSampleCards();
-  if(s.cameraHeight){
-    $('camera-height').value=String(s.cameraHeight);
-    $('camera-height-value').textContent=(s.cameraHeight/100).toFixed(2)+' m';
-  }
   await analyzeImageUrl(s.url,`ảnh ví dụ "${s.title}"`,{auto3D:$('sample-auto-3d')?.checked});
 }
 
 $('upload').onclick=()=>$('file').click();
-async function startVideo(source,name){
+async function startVideo(source,name,resumeTime=0){
   stop();const token=session;mode='camera';cameraKind='videofile';sourceBusy=true;activeSource();
+  activeVideo={source,name};
   $('camera').disabled=true;$('upload').disabled=true;status(`◌ Đang nạp video "${name}"…`);
   try{
     const url=typeof source==='string'?source:(videoObjectUrl=URL.createObjectURL(source));
@@ -2053,20 +2544,38 @@ async function startVideo(source,name){
       if(v.readyState>=2)ready();
     });
     if(token!==session)return;
+    if(resumeTime>0&&Number.isFinite(v.duration))v.currentTime=Math.min(resumeTime,Math.max(0,v.duration-.05));
     await v.play();
+    if(token!==session)return;
     await capture(v).then(b=>b.close());
+    if(token!==session)return;
+    if(source==='samples/clip-2.mp4'&&$('auto-twin-room').checked){
+      try{await loadRecordedRoom(token);}catch(e){if(token===session)$('depth-info').textContent='Đang quét lại phòng từ video · '+e.message;}
+      if(token!==session)return;
+    }
     // Render live video immediately in 3D viewport while WASM workers & depth lock warm up (<0.3s)
     renderer?.setBackground(v,cfg());
     refresh(true);
     clearInterval(videoPreviewTimer);
     videoPreviewTimer=setInterval(()=>{
-      if(token!==session||mode!=='camera'||frozen||depthCloud){
+      if(token===session&&mode==='camera'&&!frozen&&!liveDepth&&!replayActive&&observedMode()==='observed'&&snapshot?.roomEvidence?.prepared){
+        if(v.seeking||v.readyState<2)return;
+        const current=sampleSourceFrame(v);
+        if(current&&(!foregroundStamp||current!==foregroundStamp&&
+          (v.paused||current.observedAtMs-foregroundStamp.observedAtMs>250||Math.abs(current.mediaTimeS-foregroundStamp.mediaTimeS)>1))){
+          const exposure=imageCanvas(v,sourceW,sourceH);
+          showObservedPeople(exposure,personMask(sourceW,sourceH),current);
+        }
+        return;
+      }
+      if(token!==session||mode!=='camera'||frozen||depthCloud&&!snapshot?.roomEvidence?.prepared){
         clearInterval(videoPreviewTimer);videoPreviewTimer=null;return;
       }
-      renderer?.setBackground(v,cfg());
-      refresh(true);
+      if(!depthCloud||observedMode()!=='volume')renderer?.setBackground(v,cfg());
     },120);
     twinStore.pushEvent('room',`Phát video thực tế "${name}" qua hệ thống Bản sao số`);
+    if($('auto-twin-room').checked&&!twinStore.roomLocked)calibrateRoomInBackground(token,'video-auto-start');
+    cameraAuxLoop(token);
     try{
       await ensureWorkers();
     }catch(error){
@@ -2080,13 +2589,13 @@ async function startVideo(source,name){
     $('camera').disabled=false;$('upload').disabled=false;sourceBusy=false;activeSource();
     status(`● Đang chạy Bản sao số trên video "${name}"`);
     cameraPoseLoop(token);
-    cameraAuxLoop(token);
-    if($('auto-twin-room')?.checked){
-      clearTimeout(bgRoomTimer);
-      bgRoomTimer=setTimeout(()=>{if(token===session&&mode==='camera'&&!frozen)calibrateRoomInBackground(token,'video-auto-start');},150);
-    }
   }catch(e){
-    if(token===session){demo();toast(e.message);}
+    if(token===session){
+      stop();mode='camera';cameraKind='videofile';activeSource();refresh(true);
+      $('scene-label').textContent='VIDEO / LỖI NGUỒN';
+      $('snapshot-note').textContent=e.message;
+      status(`Không phát được video "${name}" · ${e.message}`);
+    }
   }
 }
 
@@ -2111,18 +2620,20 @@ $('file').onchange=async e=>{
 };
 
 const changeEngine=()=>{
+  const video=activeVideo,resumeTime=$('video').currentTime;
   const previous=mode;stop();
   abortPoseInit?.();abortPoseInit=null;poseWorker?.terminate();poseWorker=null;poseReady=false;poseLoading=null;
   if(posePending){clearTimeout(posePending.timer);posePending.reject(new Error('Đã đổi cấu hình'));posePending=null;}
   abortObjInit?.();abortObjInit=null;objWorker?.terminate();objWorker=null;objReady=false;objectReady=false;objLoading=null;
   if(objPending){clearTimeout(objPending.timer);objPending.reject(new Error('Đã đổi cấu hình'));objPending=null;}
+  if(video){startVideo(video.source,video.name,resumeTime);return;}
   demo();
   toast(`Đã chọn ${$('pose-engine').selectedOptions[0].text}, ${$('quality').selectedOptions[0].text}. ${previous==='demo'?'':'Bật lại camera hoặc tải ảnh để áp dụng.'}`);
 };
 $('mask-overlay').onchange=drawOverlay;
 $('human-only').onchange=changeEngine;$('quality').onchange=changeEngine;$('pose-engine').onchange=changeEngine;
 if($('use-server-ai'))$('use-server-ai').onchange=()=>{
-  toast($('use-server-ai').checked?'Đã bật luồng nhận diện tăng tốc từ GPU Server cục bộ.':'Đã chuyển về xử lý 100% trên Trình duyệt Antigravity.');
+  toast($('use-server-ai').checked?'Đã chọn YOLO trên server để nhận diện vật thể.':'Đã chuyển về nhận diện trên trình duyệt.');
   if(mode==='camera')ensureObjWorker();
 };
 
@@ -2156,6 +2667,8 @@ if($('depth-mode'))$('depth-mode').onchange=()=>{
     else if(dm.value==='architectural')hd.checked=false;
   }
   refresh(true);
+  if(dm.value==='volume')$('perspective').click();
+  if(dm.value==='observed')$('camera-view').click();
 };
 if($('toggle-sampled-color'))$('toggle-sampled-color').onchange=()=>{if(depthField&&mode!=='demo')rebuildDepth();else refresh(true);};
 $('predicted').onchange=()=>{if(mode==='demo')demo();else if(depthField)rebuildDepth();else refresh(true);};
@@ -2167,7 +2680,7 @@ $('scan').onchange=()=>{
 for(const [id,view] of [['reset','orbit'],['perspective','orbit'],['top','top'],['camera-view','camera'],['left-view','left'],['right-view','right'],['back-view','back'],['auto-orbit','auto']]){
   const el=$(id);if(!el)continue;
   el.onclick=()=>{
-    renderer?.view(view);
+    renderer?.view(view==='orbit'&&observedMode()==='volume'?'volume-default':view);
     document.querySelectorAll('.view-buttons button').forEach(b=>b.classList.toggle('selected',b.id===(id==='reset'?'perspective':id)));
   };
 }
@@ -2202,10 +2715,20 @@ $('fullscreen').onclick=async()=>{try{document.fullscreenElement?await document.
 function download(text,name,type){const url=URL.createObjectURL(new Blob([text],{type})),a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);}
 
 $('export').onclick=()=>{
+  if(observedMode()==='volume'){
+    const room=currentVolumeRoom();
+    if(!room)return toast('Đang dựng mô hình phòng.');
+    download(JSON.stringify({version:30,representation:'solid-room',metric:false,
+      units:'relative scene units',coordinateSystem:'Y up, calibrated camera pose in room coordinates',
+      time:new Date().toISOString(),source:cameraKind,mediaTimeS:volumePeople.observationTimeS??null,
+      room,people:volumePeople,relations:lastSceneGraph},null,2),'spatial-volume-room.json','application/json');
+    return;
+  }
   download(JSON.stringify({
     version:18,
     time:new Date().toISOString(),
     source:mode,
+    poseObservation:replayActive?twinStore.history[replayIndex]?.observation:liveStreamActive()&&!liveDepth?poseObservation(performance.now()):null,
     snapshotTime,
     representation:depthField?'Real-time 3D Digital Twin: interpolated human + OneEuroFilter + RANSAC room planes + 3D scene graph':'Multi-angle 3D human + object lifting + 3D scene graph',
     coordinateSystem:'X right, Y up, forward -Z; camera-relative units',
@@ -2217,6 +2740,7 @@ $('export').onclick=()=>{
       bounds:depthCloud.roomShell.bounds,
       confirmedPlanes:depthCloud.roomShell.confirmed,
       structuralPlanes:depthCloud.structuralPlanes,
+      observedBackground:snapshot?.roomEvidence?.manifest||null,
       inpaintedOccludedCells:depthCloud.occludedMesh?.inpaintedCells||0
     }:null,
     depth:depthField?{
@@ -2243,7 +2767,7 @@ if($('export-ditto'))$('export-ditto').onclick=()=>{
   const dittoDoc=twinStore.toDittoJSON({
     sourceMode:mode,
     poseBackend:workerBackend||'browser',
-    calibration:cfg()
+    calibration:{...cfg(),floorMap:surveyModel}
   });
   download(JSON.stringify(dittoDoc,null,2),'spatial-twin-ditto-v19.json','application/json');
   toast('Đã xuất trạng thái Bản sao số chuẩn Eclipse Ditto / OpenTwins (JSON).');
@@ -2266,7 +2790,18 @@ if($('export-benchmark-csv'))$('export-benchmark-csv').onclick=()=>{
 
 $('export-ply').onclick=()=>{
   if(!depthCloud)return;
+  if(observedMode()==='volume'){
+    const room=currentVolumeRoom();if(!room)return;
+    const parts=[...($('toggle-room').checked?room.parts:[]),...($('models').checked?volumePeople.parts:[])];
+    const visible=$('isolate').checked?parts.filter(p=>(p.entityId||p.id)===selection):parts;
+    download(volumePLY(visible),'spatial-volume-room.ply','application/octet-stream');return;
+  }
   const box=$('isolate').checked?items.find(o=>o.id===selection)?.bbox:null;
+  if(observedMode()==='observed'&&depthCloud.observed){
+    const layers=[$('toggle-room').checked&&depthCloud.observed,$('models').checked&&depthCloud.foreground];
+    download(observedPLY(layers,box,cfg()),'spatial-lab-observed-room.ply','application/octet-stream');
+    toast('Đã xuất các lớp bề mặt quan sát đang bật, với độ sâu tương đối.');return;
+  }
   download(C.cloudPLY(depthCloud,box,cfg()),'spatial-lab-room-v18.ply','application/octet-stream');
   toast('Đã xuất mô hình PLY (bao gồm bề mặt phòng quan sát và vùng nền khuất đã nội suy).');
 };
@@ -2283,18 +2818,43 @@ renderSampleGallery();
 
 // Lightweight watchdog heartbeat: advances occlusion prediction ONLY when AI hasn't ticked in >140ms
 setInterval(()=>{
-  if(mode==='camera'&&!frozen&&poseReady&&!document.hidden&&uiTab==='studio'&&!replayActive){
-    if(performance.now()-lastPoseAt>140)refresh();
+  if(mode==='camera'&&!frozen&&(poseReady||volumeExposure)&&!document.hidden&&uiTab==='studio'&&!replayActive){
+    if(performance.now()-lastSceneUpdateAt>360)refresh();
   }
 },180);
 
 createRenderer($('viewport'),id=>{selection=id;refresh(true);},(fps,type)=>{$('ui-rate').textContent=fps+' Hz';$('renderer-type').textContent=type;})
-  .then(r=>{renderer=r;demo();renderer.view('camera');})
+  .then(r=>{
+    renderer=r;
+    if(mode==='demo')demo();
+    else{
+      if(depthCloud){renderer.setDepthScene(depthCloud,snapshot);renderer.setObservedPeople(depthCloud.foreground,depthCloud.registration);}
+      refresh(true);
+    }
+    renderer.view(observedMode()==='volume'?'volume-default':'camera');
+  })
   .catch(e=>toast('Không mở được cảnh: '+e.message));
 
 function updateAnalysis(){
   const host=$('scene-analysis');host.replaceChildren();
   const paragraph=text=>{const p=document.createElement('p');p.textContent=text;host.append(p);};
+  if(observedMode()==='volume'){
+    const room=currentVolumeRoom();
+    if(!room){paragraph('Đang ước lượng cấu trúc phòng từ nguồn hình.');return;}
+    const b=room.bounds;
+    paragraph(`Khung phòng ước lượng: rộng ${(b.rightX-b.leftX).toFixed(2)}, sâu ${(b.frontZ-b.backZ).toFixed(2)}, cao ${(b.ceilY-b.floorY).toFixed(2)} đơn vị mô hình.`);
+    paragraph('Chọn bàn, màn hình hoặc ghế để xem kích thước, độ sâu và khoảng cách. Tỷ lệ tuyệt đối cần mốc đo thực địa.');
+    if(room.fit?.endpointCount){
+      const f=room.fit;
+      paragraph(`Kiểm tra lại ${f.endpointCount} đầu mép màn hình dùng để dựng phòng: sai số tái chiếu RMS ${f.reprojectionRmsPx.toFixed(1)} px. Thứ tự gần–xa đồng thuận với bản đồ độ sâu ở ${f.depthOrderAgree}/${f.depthOrderCompared} cặp màn hình.`);
+    }
+    if(room.observedFit){
+      const f=room.observedFit;
+      paragraph(`Chiếu lại ${f.count} đồ nội thất về ảnh ${f.width} × ${f.height}: tâm lệch trung vị ${f.medianCenterErrorPx.toFixed(1)} px, độ chồng lấp vùng ảnh trung vị ${Math.round(100*f.medianIoU)}%.`);
+    }
+    if(volumePeople.unplaced.length)paragraph(`${volumePeople.unplaced.length} người có quan sát nhưng chưa đủ căn cứ để đặt vào phòng.`);
+    return;
+  }
   if(mode==='demo'){
     paragraph('Cảnh mẫu Bản sao số V18 mô phỏng đồng thời: nhận diện người trên mọi góc nhìn (chính diện, chếch 45°, profile 90°, quay lưng, cận cảnh webcam, đa người) và tái tạo phòng 3D lấp đầy vùng khuất phía sau người.');
   }else if(mode==='camera'&&!frozen){
@@ -2349,7 +2909,11 @@ function cancelDepth(forceKill=false){
 }
 
 function depthRequest(bitmap,token,silent=false){
-  return new Promise((resolve,reject)=>{
+  if(depthTask?.finished)return depthTask.finished.then(()=>{
+    if(token!==session){bitmap.close();throw new Error('Nguồn hình đã đổi.');}
+    return depthRequest(bitmap,token,silent);
+  });
+  const request=new Promise((resolve,reject)=>{
     if(!depthWorker)depthWorker=new Worker('depth-worker.js',{type:'module'});
     const current=depthWorker,id=++requestId;
     const timer=setTimeout(()=>{
@@ -2367,6 +2931,8 @@ function depthRequest(bitmap,token,silent=false){
     };
     current.postMessage({type:'depth',id,session:token,bitmap,resolution:+$('depth-quality').value},[bitmap]);
   });
+  if(depthTask)depthTask.finished=request.then(()=>{},()=>{});
+  return request;
 }
 
 function requestSemantic(frame,token){
@@ -2395,13 +2961,59 @@ function requestSemantic(frame,token){
   });
 }
 
+async function loadRecordedRoom(token){
+  const load=async url=>{const img=new Image();img.src=url;await img.decode();return imageCanvas(img);};
+  const [plate,manifest,layout]=await Promise.all([load('samples/clip-2-room.png'),
+    fetch('samples/clip-2-room.json').then(r=>r.json()),fetch('samples/clip-2-layout.json').then(r=>r.json())]);
+  if(token!==session)return;
+  const video=$('video');
+  if(video.videoWidth!==manifest.width||video.videoHeight!==manifest.height||
+      !cameraRegistration(imageCanvas(video,plate.width,plate.height),plate))
+    throw new Error('Góc máy hiện tại khác nền phòng đã lưu');
+  let raw;
+  const depth=manifest.plateSha256&&manifest.plateSha256===manifest.depthForPlateSha256
+    ?await load('samples/clip-2-depth.png').catch(()=>null):null;
+  if(token!==session)return;
+  if(depth){
+    const values=new Float32Array(depth.width*depth.height);
+    const pixels=depth.getContext('2d').getImageData(0,0,depth.width,depth.height).data;
+    for(let i=0;i<values.length;i++)values[i]=pixels[4*i];
+    raw={width:depth.width,height:depth.height,values};
+  }else{
+    raw=await depthRequest(await createImageBitmap(plate),token,true);
+    if(token!==session)return;
+  }
+  snapshot=plate;snapshotTime=null;
+  plate.roomEvidence={people:[],prepared:true,manifest:{...manifest,volumeLayout:layout},sourceFrame:null};
+  depthRaw=raw;
+  depthField=C.normalizeDepth(raw.values,raw.width,raw.height);
+  observedRoomKind='registered';
+  rebuildDepth();
+  twinStore.lockRoom(depthCloud.roomShell,depthCloud.occludedMesh,{source:'clip-2-room',observedAt:snapshotTime});
+  const ref=plate.getContext('2d').getImageData(0,0,plate.width,plate.height);
+  twinStore.drift.lockReference(ref.data,plate.width,plate.height,[]);
+  $('depth-info').textContent=`Phòng máy · ${manifest.registered} khung đã căn chỉnh · ${(100*manifest.coverage).toFixed(1)}% nền có quan sát · độ sâu tương đối.`;
+  $('export-ply').disabled=false;$('semantic-run').disabled=false;showDepthMap();refresh(true);
+}
+
 function rebuildDepth(){
   if(!depthField||!snapshot)return;
-  const roomPeople=snapshot.roomEvidence?.people??people.tracks;
+  const roomPeople=snapshot.roomEvidence?.people??(rawFull.length&&observedMode()==='volume'?
+    C.wbf([...rawFull,...tiles.flatMap(t=>t.result)],.4).filter(o=>o.class==='person'):people.tracks);
   const lockedGround=mode==='camera'?0:clamp(groundOffset,-.55,.55);
   groundOffset=lockedGround;
   const roomConfig={...cfg(),width:snapshot.width,height:snapshot.height,groundOffset:lockedGround};
-  calibrateRelativeDepth(roomPeople,roomConfig);
+  const autoVolume=observedMode()==='volume'&&!snapshot.roomEvidence?.manifest;
+  calibrateRelativeDepth(autoVolume||snapshot.roomEvidence?[]:roomPeople,roomConfig);
+  if(autoVolume){
+    const fit=fitVisibleFloor(depthField,semanticResult,roomConfig);
+    if(fit){
+      for(let i=0;i<depthField.depths.length;i++)depthField.depths[i]*=fit.scale;
+      depthField.near*=fit.scale;depthField.far*=fit.scale;
+      depthField.scaleReference='Mặt sàn quan sát và chiều cao camera giả định';
+      depthField.floorFit=roomConfig.floorFit=fit;
+    }
+  }
   C.denoiseDepthField(depthField);
   const imgData=snapshot._imageData||(snapshot._imageData=snapshot.getContext('2d').getImageData(0,0,snapshot.width,snapshot.height));
   const useSampled=$('toggle-sampled-color')?.checked!==false;
@@ -2416,7 +3028,7 @@ function rebuildDepth(){
     depthCloud,
     semanticResult,
     $('body-shape').checked?(snapshot.roomEvidence?snapshot.roomEvidence.mask:bodyMask):null,
-    {...roomConfig,inferRoomPlanes:true,completeRoom:$('predicted').checked,personBoxes}
+    {...roomConfig,inferRoomPlanes:true,completeRoom:$('predicted').checked||Boolean(snapshot.roomEvidence),personBoxes}
   );
   const canonicalGround=Number.isFinite(depthCloud.roomShell?.camOriginY)
     ?roomConfig.cameraHeight-depthCloud.roomShell.camOriginY
@@ -2435,7 +3047,37 @@ function rebuildDepth(){
     :'Đã làm mượt bề mặt cảnh';
   const occCount=depthCloud.occludedMesh?.inpaintedCells||0;
   $('scene-geometry-info').textContent=`${planeText}${occCount?` · Đã lấp ${occCount} ô vùng khuất sau người`:''}.`;
-  renderer?.setDepthScene(depthCloud,snapshot);
+  const evidence=snapshot.roomEvidence;
+  const cutout=evidence?.cutout||(!evidence?personMask(snapshot.width,snapshot.height,{
+    semantic:semanticResult,body:bodyMask,detections:roomPeople,boxes:(!semanticResult&&!bodyMask)?roomPeople.filter(p=>!p.polygon).map(p=>p.bbox).filter(Boolean):[] }):null);
+  const roomImage=cutout?maskedLayer(snapshot,cutout,false):snapshot;
+  depthCloud.observed=observedSurface(roomImage,depthField,{...roomConfig,groundOffset},depthCloud.camPitch||0);
+  if(evidence?.manifest){
+    const m=evidence.manifest,config=cfg(),pitch=depthCloud.camPitch||0;
+    const camera={y:config.cameraHeight-groundOffset,aspect:m.width/m.height,
+      tanHalfFov:Math.tan(config.fov*Math.PI/360),sinPitch:Math.sin(pitch),cosPitch:Math.cos(pitch)};
+    depthCloud.roomAnchors=m.anchors.map((a,i)=>{
+      const [x,y,w,h]=a.bbox,u=(x+w/2)/m.width,v=(y+h/2)/m.height;
+      const depth=depthField.depths[Math.round(v*(depthField.height-1))*depthField.width+Math.round(u*(depthField.width-1))];
+      const [cx,cy,cz]=roomPoint(u,v,depth,camera);
+      const scale=2*depth*camera.tanHalfFov/m.width;
+      return {...a,id:'R'+(i+1),name:names[a.class]||a.class,depth,x:cx,y:cy-h*scale/2,z:cz,
+        w:w*scale,h:h*scale,d:Math.max(.04,w*scale*.08),layoutPlaced:true,persisted:true,approximate:true,
+        bbox:[x/m.width*config.width,y/m.height*config.height,w/m.width*config.width,h/m.height*config.height],
+        roomAnchor:true,depthMethod:`Nền phòng · thấy trong ${a.hits}/${m.registered} khung · độ sâu tương đối`};
+    });
+  }
+  const baseObjects=(evidence?.detections||things.tracks).filter(o=>o.class!=='person'&&o.bbox);
+  const genericConfig={...roomConfig,groundOffset};
+  const genericObjects=evidence?.manifest?[]:baseObjects.map((o,i)=>({...C.lift(o,genericConfig,groundOffset,depthField),id:o.id||'A'+(i+1)}));
+  if(!evidence?.manifest&&semanticResult)
+    genericObjects.push(...Reconstruction.extractSemanticObjects(semanticResult,depthField,[...roomPeople,...baseObjects],genericConfig));
+  rebuildVolumeRoom(genericConfig,evidence?.manifest,genericObjects);
+  if(depthField.floorFit)depthCloud.volumeRoom.floorFit=depthField.floorFit;
+  if(evidence?.scan&&depthCloud.volumeRoom)depthCloud.volumeRoom.scan=evidence.scan;
+  renderer?.setDepthScene(depthCloud,snapshot);foregroundStamp=null;
+  if(observedMode()==='observed'&&cutout&&(evidence?.segmented||(!evidence&&(bodyMask||semanticResult))))
+    showObservedPeople(snapshot,cutout,evidence?.frame);
   if(cleanPlateCanvas&&cleanPlateCanvas.width>0)renderer?.updateCleanPlate(cleanPlateCanvas);
   refresh(true);
 }
@@ -2484,8 +3126,11 @@ async function runDepthAnalysis(){
     people.clear();things.clear();rawFull=[];tiles=[];depthField=depthCloud=depthRaw=null;
     renderer?.setDepthScene(null);activeSource();
 
-    // Phase 1: Human Pose + Multi-crop Objects first (prevents 5-worker WASM/ONNX/WebGL stampede)
-    await ensureWorkers();if(token!==session)return;
+    // Collect masks on this exposure. Build the static world even if the
+    // optional pose worker takes longer to initialise or is unavailable.
+    const roomFirst=observedMode()==='volume';
+    if(roomFirst)await ensureObjWorker();else await ensureWorkers();
+    if(token!==session)return;
 
     if(objectReady){
       accept(await inferObject(await capture(snapshot),null,token,true),true);
@@ -2497,9 +3142,12 @@ async function runDepthAnalysis(){
     }
     if(token!==session)return;
 
-    const poseRes=await inferPose(await capture(snapshot),token,true);
-    if(token!==session)return;
-    accept(poseRes,true);
+    let poseRes=null;
+    if(!roomFirst){
+      poseRes=await inferPose(await capture(snapshot),token,true);
+      if(token!==session)return;
+      accept(poseRes,true);
+    }
     await new Promise(r=>setTimeout(r,40));
     if(token!==session)return;
 
@@ -2514,17 +3162,30 @@ async function runDepthAnalysis(){
       :null;
     if(token!==session)return;
 
-    if($('body-shape').checked){
+    if(semRes){semanticResult=semRes;renderSemanticLegend(semRes);}
+    depthRaw=depthRes;
+    depthField=C.normalizeDepth(depthRes.values,depthRes.width,depthRes.height);
+    if(roomFirst){
+      rebuildDepth();showDepthMap();
+      if(depthCloud?.roomShell)twinStore.lockRoom(depthCloud.roomShell,depthCloud.occludedMesh,{source:'snapshot-3d'});
+      $('export-ply').disabled=false;
+      status('● Đã dựng phòng và nội thất · đang kiểm tra tư thế người');
+      try{
+        await ensurePoseWorker();
+        if(token!==session)return;
+        poseRes=await inferPose(await capture(snapshot),token,true);
+        if(token!==session)return;
+        accept(poseRes,true);
+      }catch(e){if(token===session)$('body-info').textContent='Tư thế còn thiếu · '+e.message;}
+    }
+    if(poseRes&&$('body-shape').checked){
       await launchBody(await createImageBitmap(snapshot),poseRes.result,token,true).catch(err=>{if(token===session)$('body-info').textContent=err.message;});
       if(token!==session)return;
       await rescueMissedPeopleFromBody(snapshot,token);
       if(token!==session)return;
     }
 
-    if(semRes){semanticResult=semRes;renderSemanticLegend(semRes);}
-    depthRaw=depthRes;
-    depthField=C.normalizeDepth(depthRes.values,depthRes.width,depthRes.height);
-    rebuildDepth();
+    if(!roomFirst)rebuildDepth();
     showDepthMap();
     if(depthCloud?.roomShell)twinStore.lockRoom(depthCloud.roomShell,depthCloud.occludedMesh,{source:'snapshot-3d'});
     $('depth-info').textContent=`${depthRes.width} × ${depthRes.height} · ${depthCloud.count.toLocaleString('vi-VN')} điểm · ${(depthRes.inferenceMs/1000).toFixed(1)}s. Đã dựng phòng 3D & lấp vùng khuất.`;
@@ -2622,7 +3283,18 @@ function calibrateRelativeDepth(roomPeople,roomConfig){
 
 function sceneDescription(){
   if(replayActive)return 'Bản sao số 3D · Đang xem lại lịch sử chuyển động';
-  if(mode==='camera'&&!frozen&&twinStore.roomLocked)return 'Bản sao số 3D sống · Phòng đã khóa · Đang bám người';
+  if(observedMode()==='volume'){
+    const room=currentVolumeRoom();
+    if(!room)return 'Đang dựng cấu trúc phòng';
+    const count=c=>room.entities.filter(e=>e.class===c).length;
+    return `Mô hình khối · ${count('desk')} bàn · ${count('monitor')} màn hình · ${count('chair')} ghế · độ sâu ước lượng`;
+  }
+  if(observedMode()==='observed'&&mode!=='demo'){
+    if(!depthCloud?.observed)return 'Đang dựng nền phòng từ camera';
+    const evidence=snapshot?.roomEvidence?.manifest;
+    return (evidence?`Nền từ ${evidence.registered} khung · ${evidence.anchors.length} vùng neo cố định`:'Bề mặt quan sát từ camera')+' · độ sâu tương đối';
+  }
+  if(mode==='camera'&&!frozen&&twinStore.roomLocked)return `Khung phòng ước lượng · ${twinStore.staticMap.entries.filter(e=>e.hits>=3).length} vật cố định đã neo`;
   return depthField
     ?(liveDepth?'Phòng 3D trực tiếp · đã lấp vùng khuất':'Phòng 3D & vùng khuất · khung đồng bộ')
     :people.tracks.some(p=>p.has3D)
@@ -2806,15 +3478,12 @@ function launchBody(bitmap,poses,token,still,publish=true){
   });
 }
 
-async function analyzeBody(source,token){
+async function analyzeBody(source,poses,token){
   try{
     cancelBody();
-    const frame=await capture(source),copy=await createImageBitmap(frame);
-    let m;
-    try{m=await inferPose(frame,token,true);}catch(e){copy.close();throw e;}
-    if(token!==session){copy.close();return;}
-    accept(m,true);
-    await launchBody(copy,m.result,token,true);
+    const bitmap=await createImageBitmap(source);
+    if(token!==session){bitmap.close();return;}
+    await launchBody(bitmap,poses,token,true);
   }catch(e){
     if(token===session){
       $('body-info').textContent='Chưa phân vùng được người: '+e.message;
@@ -2870,14 +3539,24 @@ globalThis.__spatialLab={
   startPhoneBridge,
   getState:()=>({
     mode,cameraKind,phoneRoom,phoneSeq,frozen,bgRoomBusy,roomLocked:twinStore.roomLocked,
+    observed2DCount:volumePeople.detectedBoxes,unlocalizedCount:volumePeople.unplaced.length,
     poseRateNum,poseLatency,objLatency,drawnPose:lastDrawnPose?{...lastDrawnPose}:null,
     roomSourceFrame:snapshot?.roomEvidence?.sourceFrame??null,
+    volume:observedMode()==='volume'&&currentVolumeRoom()?{
+      source:currentVolumeRoom().source,metric:false,staticParts:currentVolumeRoom().parts.length,
+      classes:currentVolumeRoom().entities.reduce((counts,e)=>{counts[e.class]=(counts[e.class]||0)+1;return counts;},{}),
+      people:volumePeople.entities.map(o=>({id:o.id,support:o.support,seatId:o.seatId,center:o.center})),
+      unplaced:volumePeople.unplaced,detectedBoxes:volumePeople.detectedBoxes??null,
+      registrationSupport:volumePeople.registrationSupport??null,
+      mediaTimeS:volumePeople.observationTimeS??null}:null,
+    observedRoom:depthCloud?.observed?{kind:observedRoomKind,cells:depthCloud.observed.cells.length,anchors:depthCloud.roomAnchors?.length||0,
+      peopleFrame:foregroundStamp?.sourceFrame??null,peopleTimeS:foregroundStamp?.mediaTimeS??null}:null,
     groundOffset,
     cloudGroundOffset:depthCloud?.groundOffset??null,
     camPitch:depthCloud?.camPitch??0,
     roomBounds:depthCloud?.roomShell?.bounds??null,
     peopleCount:items.filter(x=>x.class==='person').length,
-    observedPeopleCount:items.filter(x=>x.class==='person'&&!x.stale&&!x.predicting).length,
+    observedPeopleCount:twinStore.observation?.occupancyAvailable===false?null:items.filter(x=>x.class==='person'&&!x.stale&&!x.predicting).length,
     itemCount:items.length,backend:workerBackend
   }),
   startSyntheticCamera:async(sampleUrl='samples/desk-side-profile.jpg')=>{
@@ -2902,9 +3581,17 @@ globalThis.__spatialLab={
   stop:()=>demo()
 };
 
-discoverGpuServer();
+const serverDiscovery=discoverGpuServer();
 try{
   const qp=new URLSearchParams(location.search);
   const watchRoom=qp.get('watchPhone');
   if(watchRoom)setTimeout(()=>startPhoneBridge(watchRoom),250);
+  else if(qp.has('sample')){
+    const option=[...$('sample-video').options].find(o=>o.value===`samples/${qp.get('sample')}.mp4`);
+    if(option)serverDiscovery.then(()=>{
+      if(mode!=='demo'||sourceBusy)return;
+      if(serverAvailable&&!getServerApiBase())$('use-server-ai').checked=true;
+      startVideo(option.value,option.textContent);
+    });
+  }
 }catch{}

@@ -1236,7 +1236,8 @@ function cloudPLY(cloud,box=null,cfg=null){
 function buildSceneGraph(items,room=null){
   const list=items||[];
   const byId=new Map(list.map(o=>[o.id,o]));
-  const people=list.filter(o=>o.class==='person');
+  // A box confirms presence. A held or illustrative skeleton cannot confirm a new action.
+  const people=list.filter(o=>o.class==='person'&&!o.proxy&&!o.poseHeld&&!o.stale&&!o.predicting);
   const objs=list.filter(o=>o.class!=='person');
   const tables=objs.filter(o=>o.class==='dining table'||o.class==='desk');
   const finitePt=p=>Array.isArray(p)&&p.length>=3&&p.every(Number.isFinite);

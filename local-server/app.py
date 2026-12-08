@@ -212,7 +212,6 @@ class YoloTwinEngine:
                 "detections": detections,
                 "metric": False,
             }
-            publisher.publish(payload)
             return payload
 
 
@@ -392,6 +391,7 @@ async def _handle_ws_stream(ws: WebSocket, use_tracking: bool):
             _last_track_ws_id = ws_id
         while True:
             raw = await ws.receive_bytes()
+            received_ns = time.time_ns()
             metrics["frames_received"] += 1
             if len(raw) > MAX_BYTES:
                 metrics["frames_rejected"] += 1
@@ -405,6 +405,9 @@ async def _handle_ws_stream(ws: WebSocket, use_tracking: bool):
                         await asyncio.to_thread(engine.reset_tracking)
                         _last_track_ws_id = ws_id
                     result = await asyncio.to_thread(engine.predict, raw, use_tracking)
+                    # A decimal string preserves nanoseconds in JavaScript clients.
+                    result["server_received_at_ns"] = str(received_ns)
+                    publisher.publish(result)
                 metrics["frames_processed"] += 1
                 if isinstance(result, dict) and "inference_ms" in result:
                     metrics["last_inference_ms"] = round(float(result["inference_ms"]), 2)

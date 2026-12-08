@@ -1,0 +1,154 @@
+{
+  "width": 640,
+  "height": 360,
+  "registered": 60,
+  "samples": 64,
+  "coverage": 0.94591,
+  "anchors": [
+    {
+      "class": "chair",
+      "bbox": [
+        271.27,
+        291.47,
+        90.22,
+        62.86
+      ],
+      "hits": 59,
+      "score": 0.622
+    },
+    {
+      "class": "computer",
+      "bbox": [
+        375.61,
+        300.98,
+        65.52,
+        54.05
+      ],
+      "hits": 59,
+      "score": 0.694
+    },
+    {
+      "class": "computer",
+      "bbox": [
+        367.26,
+        244.92,
+        105.58,
+        88.94
+      ],
+      "hits": 59,
+      "score": 0.44
+    },
+    {
+      "class": "computer",
+      "bbox": [
+        327.9,
+        208,
+        55.93,
+        45.9
+      ],
+      "hits": 59,
+      "score": 0.472
+    },
+    {
+      "class": "computer",
+      "bbox": [
+        105.13,
+        267.64,
+        128.88,
+        86.22
+      ],
+      "hits": 60,
+      "score": 0.757
+    },
+    {
+      "class": "computer",
+      "bbox": [
+        198.52,
+        213.31,
+        59.58,
+        58
+      ],
+      "hits": 59,
+      "score": 0.336
+    },
+    {
+      "class": "computer",
+      "bbox": [
+        394.5,
+        212.17,
+        75.77,
+        50.1
+      ],
+      "hits": 59,
+      "score": 0.54
+    },
+    {
+      "class": "computer",
+      "bbox": [
+        26.04,
+        238.51,
+        75.95,
+        90.49
+      ],
+      "hits": 55,
+      "score": 0.394
+    },
+    {
+      "class": "computer",
+      "bbox": [
+        505.53,
+        242.95,
+        49.54,
+        53.51
+      ],
+      "hits": 41,
+      "score": 0.202
+    },
+    {
+      "class": "computer",
+      "bbox": [
+        279.17,
+        230.53,
+        73.65,
+        68.49
+      ],
+      "hits": 39,
+      "score": 0.204
+    },
+    {
+      "class": "computer",
+      "bbox": [
+        202.59,
+        189.4,
+        35.56,
+        28.12
+      ],
+      "hits": 58,
+      "score": 0.399
+    },
+    {
+      "class": "computer",
+      "bbox": [
+        540.13,
+        230.21,
+        72.6,
+        56.46
+      ],
+      "hits": 34,
+      "score": 0.179
+    },
+    {
+      "class": "computer",
+      "bbox": [
+        280,
+        191.86,
+        40.95,
+        39.81
+      ],
+      "hits": 52,
+      "score": 0.223
+    }
+  ],
+  "plateSha256": "fd7c66f96652aa436e153f72a5a8d3445def75ee779aba824770de4faf9dcf12",
+  "depthForPlateSha256": "fd7c66f96652aa436e153f72a5a8d3445def75ee779aba824770de4faf9dcf12"
+}
